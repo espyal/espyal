@@ -35,4 +35,31 @@ describe.skipIf(!existsSync(PILOT))("ci-sast-pilot corpus", () => {
         }
         expect(workflows).toBeGreaterThan(dirs.length - 10);
     });
+
+    it("parses every expression and gives every expression reference a target", () => {
+        let expressions = 0;
+        for (const d of dirs) {
+            const g = generate(d).graph;
+            const referenced = new Set(g.edges.filter((e) => e.rel === "REFERS_TO").map((e) => e.from));
+            for (const n of g.nodes.values()) {
+                if (n.type === "Expression") {
+                    expressions++;
+                    // Parsed (one AST root) or reported (an error and a diagnostic): never silently dropped.
+                    const parsed = g.out(n.id, "CONTAINS").length === 1;
+                    expect(parsed || JSON.parse(n.props!).error !== undefined, `${d} ${n.id}`).toBe(true);
+                }
+                if (n.language === "github-actions-expression" && n.type === "ContextAccess") {
+                    // The outermost access node of each chain carries the REFERS_TO edges.
+                    let x = n.id;
+                    for (;;) {
+                        const up = g.edges.find((e) => e.rel === "SON" && e.to === x && e.key === "expr");
+                        if (!up || g.node(up.from).type !== "IndexAccess") break;
+                        x = up.from;
+                    }
+                    expect(referenced.has(x), `${d} ${n.id}`).toBe(true);
+                }
+            }
+        }
+        expect(expressions).toBeGreaterThan(500);
+    });
 });

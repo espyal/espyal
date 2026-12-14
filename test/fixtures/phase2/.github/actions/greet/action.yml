@@ -1,0 +1,23 @@
+name: Greet
+inputs:
+  name:
+    required: true
+  greeting:
+    default: Hello ${{ github.actor }}
+outputs:
+  message:
+    value: ${{ steps.say.outputs.msg }}
+  inner:
+    value: ${{ steps.nested.outputs.out }}
+runs:
+  using: composite
+  steps:
+    - id: say
+      run: echo "msg=${{ inputs.greeting }} ${{ inputs.name }}" >> "$GITHUB_OUTPUT"
+      shell: bash
+    - id: nested
+      uses: ./.github/actions/inner
+      with:
+        text: ${{ inputs.name }}
+    - run: echo "${{ env.CALLER }} ${{ matrix.os }} ${{ secrets.NOPE }}"
+      shell: bash

@@ -7,7 +7,9 @@ const NODE_RET = Object.keys(NODE_COLUMNS)
     .map((c) => `n.${c} AS ${c}`)
     .join(", ");
 // References whose target says whether they resolved: alias -> anchor, uses -> action/workflow, needs -> job.
+// (Expression references, which also use REFERS_TO, are counted by resolution in `expressions`.)
 const REFERENCE_RELS = ["REFERS_TO", "CALLS_ACTION", "CALLS_WORKFLOW", "DEPENDS_ON"];
+const EXPR = "github-actions-expression";
 
 export async function stats(db: GraphDb, dbPath: string) {
     const meta = Object.fromEntries(
@@ -18,7 +20,8 @@ export async function stats(db: GraphDb, dbPath: string) {
     for (const rel of RELATIONS) relationships[rel] = await count(`MATCH ()-[e:${rel}]->() RETURN count(e) AS n`);
     const references: Record<string, { resolved: number; external: number; unresolved: number }> = {};
     for (const rel of REFERENCE_RELS) {
-        const rows = await db.query(`MATCH ()-[:${rel}]->(t:${NODE}) RETURN t.type AS t, count(*) AS n`);
+        const from = rel === "REFERS_TO" ? `(:${NODE} {language: 'yaml'})` : "()";
+        const rows = await db.query(`MATCH ${from}-[:${rel}]->(t:${NODE}) RETURN t.type AS t, count(*) AS n`);
         const by = (t: string) => Number(rows.find((r) => r.t === t)?.n ?? 0);
         const total = rows.reduce((a, r) => a + Number(r.n), 0);
         references[rel] = {
@@ -27,6 +30,33 @@ export async function stats(db: GraphDb, dbPath: string) {
             unresolved: by("UnresolvedReference"),
         };
     }
+    // One reference occurrence per expression AST node with REFERS_TO edges; all of its edges share one resolution.
+    const resolutions = await db.query(
+        `MATCH (r:${NODE} {language: '${EXPR}'})-[e:REFERS_TO]->() WITH r, min(e.props) AS p RETURN p`
+    );
+    const byResolution: Record<string, number> = {};
+    for (const r of resolutions) {
+        const k = JSON.parse(r.p as string).resolution as string;
+        byResolution[k] = (byResolution[k] ?? 0) + 1;
+    }
+    // Invocation-specific bindings: BINDS_INPUT / BINDS_OUTPUT edges, and the distinct sites they belong to.
+    const bindings = await db.query(
+        `MATCH ()-[e]->() WHERE label(e) IN ['BINDS_INPUT', 'BINDS_OUTPUT'] RETURN label(e) AS rel, e.props AS p`
+    );
+    const expressions = {
+        expressions: await count(
+            `MATCH (n:${NODE} {language: 'github-actions', type: 'Expression'}) RETURN count(n) AS n`
+        ),
+        astNodes: await count(`MATCH (n:${NODE} {layer: 'ast', language: '${EXPR}'}) RETURN count(n) AS n`),
+        diagnostics: await count(`MATCH (n:${NODE} {layer: 'diagnostic', language: '${EXPR}'}) RETURN count(n) AS n`),
+        references: Object.values(byResolution).reduce((a, b) => a + b, 0),
+        byResolution,
+        bindings: {
+            inputs: bindings.filter((r) => r.rel === "BINDS_INPUT").length,
+            outputs: bindings.filter((r) => r.rel === "BINDS_OUTPUT").length,
+            sites: new Set(bindings.map((r) => JSON.parse(r.p as string).site)).size,
+        },
+    };
     return {
         files: await count(`MATCH (n:${NODE} {layer: 'repository', type: 'File'}) RETURN count(n) AS n`),
         documents: await count(`MATCH (n:${NODE} {language: 'yaml', type: 'Document'}) RETURN count(n) AS n`),
@@ -38,6 +68,7 @@ export async function stats(db: GraphDb, dbPath: string) {
         ).map((r) => ({ layer: r.layer, language: r.language, type: r.type, count: Number(r.n) })),
         relationships,
         references,
+        expressions,
         diagnostics: (
             await db.query(
                 `MATCH (n:${NODE} {layer: 'diagnostic'}) RETURN n.language AS language, n.name AS code, count(*) AS n ORDER BY language, code`

@@ -102,6 +102,12 @@ describe("database", () => {
         expect(s.references.CALLS_WORKFLOW).toEqual({ resolved: 1, external: 1, unresolved: 0 });
         expect(s.references.DEPENDS_ON).toEqual({ resolved: 3, external: 0, unresolved: 1 });
         expect(s.references.REFERS_TO).toEqual({ resolved: 1, external: 0, unresolved: 0 });
+        expect(s.expressions).toMatchObject({
+            expressions: [...g.nodes.values()].filter((n) => n.type === "Expression").length,
+            references: 8,
+            byResolution: { exact: 5, runtime: 3 },
+            bindings: { inputs: 2, outputs: 3, sites: 3 },
+        });
         expect(s.diagnostics.map((d) => d.code)).toContain("DUPLICATE_KEY");
         expect(s.databaseBytes).toBeGreaterThan(0);
         expect(s.generationMs).not.toBeNull();

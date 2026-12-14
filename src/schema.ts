@@ -28,9 +28,11 @@ export const NODE_COLUMNS = {
 // Every relationship table has these columns; anything relationship-specific beyond them goes in `props` (JSON).
 export const REL_COLUMNS = { key: "STRING", idx: "INT64", props: "STRING" } as const;
 
-/** repository: Repository/File; ast: native parser nodes; semantic: meaning derived from the AST; reference: targets
- * that are not in the repository (external) or could not be found (unresolved); diagnostic: parser and pass reports. */
-export type Layer = "repository" | "ast" | "semantic" | "reference" | "diagnostic";
+/** repository: Repository/File; ast: native parser nodes (YAML, and expressions embedded in YAML scalars); semantic:
+ * meaning derived from the AST, each node DERIVED_FROM one AST node; synthetic: declarations the platform provides,
+ * which no repository source declares (GitHub contexts, secret and variable identities); reference: targets that are
+ * not in the repository (external) or could not be found (unresolved); diagnostic: parser and pass reports. */
+export type Layer = "repository" | "ast" | "semantic" | "synthetic" | "reference" | "diagnostic";
 
 /** Every relationship Espyal generates, in layer order. Each table exists from open(), so an unused one is zero rows. */
 export const RELATIONS = [
@@ -54,6 +56,11 @@ export const RELATIONS = [
     "EXECUTES",
     "HAS_PERMISSION",
     "HAS_CONDITION",
+    // GitHub Actions expressions, resolution and invocation bindings
+    "HAS_EXPRESSION",
+    "HAS_DEFAULT",
+    "BINDS_INPUT",
+    "BINDS_OUTPUT",
 ] as const;
 export type Rel = (typeof RELATIONS)[number];
 

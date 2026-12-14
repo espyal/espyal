@@ -3,6 +3,7 @@ import { existsSync, statSync, writeFileSync } from "node:fs";
 import { Command } from "commander";
 import { exportGraph, inspect, stats, toDot } from "./commands.js";
 import { generate } from "./generate.js";
+import { SCHEMA_SOURCE } from "./gha/schema.js";
 import { GraphDb } from "./store.js";
 
 const pkg = { name: "espyal", version: "0.1.0" };
@@ -38,7 +39,12 @@ graph
             opts.output,
             g,
             sources,
-            { generator: `${pkg.name} ${pkg.version}`, ...summary, durationMs: Math.round(summary.durationMs) },
+            {
+                generator: `${pkg.name} ${pkg.version}`,
+                schema: SCHEMA_SOURCE,
+                ...summary,
+                durationMs: Math.round(summary.durationMs),
+            },
             opts.force
         );
         const writeMs = Math.round(performance.now() - t0);
@@ -64,7 +70,7 @@ graph
 
 graph
     .command("stats <db>")
-    .description("Counts of files, nodes, relationships, references and diagnostics")
+    .description("Counts of files, nodes, relationships, references, expressions, bindings and diagnostics")
     .option("--json", "Print JSON")
     .action((db: string, opts: { json?: boolean }) =>
         withDb(db, async (d) => {
@@ -80,6 +86,14 @@ graph
             for (const [k, n] of Object.entries(s.relationships)) row(n, k);
             console.log("\nreferences (resolved / external / unresolved):");
             for (const [k, r] of Object.entries(s.references)) row(`${r.resolved}/${r.external}/${r.unresolved}`, k);
+            const x = s.expressions;
+            console.log(
+                `\nexpressions: ${x.expressions}, expression AST nodes: ${x.astNodes}, references: ${x.references}`
+            );
+            for (const [k, n] of Object.entries(x.byResolution)) row(n, k);
+            console.log(
+                `bindings: ${x.bindings.inputs} input, ${x.bindings.outputs} output, at ${x.bindings.sites} invocation site(s)`
+            );
             console.log("\ndiagnostics:");
             if (!s.diagnostics.length) console.log("  none");
             for (const x of s.diagnostics) row(x.count, `${x.language} ${x.code}`);

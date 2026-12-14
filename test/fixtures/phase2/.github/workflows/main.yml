@@ -1,0 +1,73 @@
+name: Main
+on:
+  pull_request_target:
+  workflow_dispatch:
+    inputs:
+      target:
+        default: prod
+env:
+  WF: w
+  SHARED: from-workflow
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [linux, mac]
+        include:
+          - extra: x
+    env:
+      SHARED: from-job
+      JOBONLY: ${{ inputs.target }}
+      BAD: ${{ env.WF }}
+    outputs:
+      greeting: ${{ steps.g1.outputs.message }}
+      late: ${{ env.LATER }}
+    steps:
+      - id: g1
+        uses: ./.github/actions/greet
+        with:
+          name: ${{ github.event.pull_request.title }}
+      - id: g2
+        uses: ./.github/actions/greet
+        with:
+          name: fixed
+          greeting: Hi
+        env:
+          SHARED: from-step
+          OWN: ${{ env.SHARED }}
+      - id: ext
+        uses: actions/github-script@v7
+        with:
+          script: console.log("${{ steps.g2.outputs.message }}")
+      - run: echo "${{ steps.ext.outputs.result }} ${{ env.SHARED }} ${{ matrix.os }} ${{ matrix.extra }} ${{ steps.g1.outputs.nope }} ${{ steps.later.outputs.x }} ${{ env.UNSET }} ${{ steps[matrix.os].outputs.x }}"
+      - id: later
+        if: steps.g1.outcome == 'success' && secrets.TOKEN
+        run: echo done
+      - uses: ./.github/actions/missing
+        with:
+          a: b
+  call:
+    needs: build
+    uses: ./.github/workflows/callee.yml
+    with:
+      level: ${{ needs.build.outputs.greeting }}
+    secrets:
+      token: ${{ secrets.DEPLOY }}
+  inherit:
+    uses: ./.github/workflows/callee.yml
+    secrets: inherit
+  after:
+    needs: [call]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ needs.call.outputs.result }} ${{ needs.build.outputs.greeting }} ${{ steps.g1.outputs.message }} ${{ vars.REGION }}"
+  remote:
+    uses: octo/repo/.github/workflows/x.yml@v1
+    with:
+      a: 1
+  after-remote:
+    needs: remote
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ needs.remote.outputs.thing }}"

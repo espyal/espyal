@@ -1,0 +1,13 @@
+name: Inner
+inputs:
+  text: {}
+  name: {}
+outputs:
+  out:
+    value: ${{ steps.i.outputs.o }}
+runs:
+  using: composite
+  steps:
+    - id: i
+      run: echo "o=${{ inputs.text }}" >> "$GITHUB_OUTPUT"
+      shell: bash

@@ -2,10 +2,12 @@
 
 <p align="center"><img src="assets/logo.png" alt="Espyal" width="360"></p>
 
-Graph-based static analysis engine for CI/CD configuration. Phase 1 parses every YAML file of a repository into a
-graph database: the native YAML AST, plus a GitHub Actions semantic layer (workflows, triggers, jobs, steps, inputs,
-outputs, env, permissions, conditions, and action, reusable workflow and command invocations). It does not detect
-vulnerabilities yet.
+Graph-based static analysis engine for CI/CD configuration. It parses every YAML file of a repository into a graph
+database: the native YAML AST; a GitHub Actions semantic layer (workflows, triggers, jobs, steps, inputs, outputs, env,
+permissions, conditions, and action, reusable workflow and command invocations); the native AST of every `${{ }}`
+expression, parsed with GitHub's own expression parser; what each expression reference resolves to under GitHub's
+context-availability rules; and per-invocation bindings of local action and reusable workflow inputs and outputs. It
+does not detect vulnerabilities yet.
 
 ## Install
 
@@ -42,7 +44,7 @@ Generation only reads files. It never executes workflows or scripts and never do
 npm test          # vitest; includes the ci-sast-pilot corpus when ../ci-sast-pilot exists (ESPYAL_PILOT overrides)
 npm run lint      # eslint + prettier --check
 npm run build     # tsc -> build/
-node scripts/corpus-bench.mjs ../ci-sast-pilot/benchmarks graphs [CASE-ID ...]   # timings, sizes, sample DBs
+node scripts/corpus-bench.mjs ../ci-sast-pilot/benchmarks graphs [CASE-ID ... | --all]   # timings, sizes, DBs
 ```
 
 ## Documentation

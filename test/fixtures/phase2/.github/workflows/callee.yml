@@ -1,0 +1,22 @@
+on:
+  workflow_call:
+    inputs:
+      level:
+        type: string
+        default: info
+      mode:
+        type: string
+        default: fast
+    secrets:
+      token: {}
+    outputs:
+      result:
+        value: ${{ jobs.work.outputs.r }}
+jobs:
+  work:
+    runs-on: ubuntu-latest
+    outputs:
+      r: ${{ steps.s.outputs.r }}
+    steps:
+      - id: s
+        run: echo "r=${{ inputs.level }} ${{ secrets.token }} ${{ secrets.OTHER }} ${{ inputs.nope }}" >> "$GITHUB_OUTPUT"

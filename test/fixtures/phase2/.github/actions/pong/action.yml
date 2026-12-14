@@ -1,0 +1,5 @@
+name: Pong
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/ping
