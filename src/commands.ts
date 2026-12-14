@@ -1,0 +1,121 @@
+// What the CLI's graph subcommands do, over a saved database. Each returns data; cli.ts prints it.
+import { statSync } from "node:fs";
+import { META, NODE, NODE_COLUMNS, REL_COLUMNS, RELATIONS } from "./schema.js";
+import type { GraphDb } from "./store.js";
+
+const NODE_RET = Object.keys(NODE_COLUMNS)
+    .map((c) => `n.${c} AS ${c}`)
+    .join(", ");
+// References whose target says whether they resolved: alias -> anchor, uses -> action/workflow, needs -> job.
+const REFERENCE_RELS = ["REFERS_TO", "CALLS_ACTION", "CALLS_WORKFLOW", "DEPENDS_ON"];
+
+export async function stats(db: GraphDb, dbPath: string) {
+    const meta = Object.fromEntries(
+        (await db.query(`MATCH (m:${META}) RETURN m.key AS k, m.value AS v`)).map((r) => [r.k, r.v])
+    );
+    const count = async (q: string, p?: Record<string, unknown>) => Number((await db.query(q, p))[0].n);
+    const relationships: Record<string, number> = {};
+    for (const rel of RELATIONS) relationships[rel] = await count(`MATCH ()-[e:${rel}]->() RETURN count(e) AS n`);
+    const references: Record<string, { resolved: number; external: number; unresolved: number }> = {};
+    for (const rel of REFERENCE_RELS) {
+        const rows = await db.query(`MATCH ()-[:${rel}]->(t:${NODE}) RETURN t.type AS t, count(*) AS n`);
+        const by = (t: string) => Number(rows.find((r) => r.t === t)?.n ?? 0);
+        const total = rows.reduce((a, r) => a + Number(r.n), 0);
+        references[rel] = {
+            resolved: total - by("ExternalReference") - by("UnresolvedReference"),
+            external: by("ExternalReference"),
+            unresolved: by("UnresolvedReference"),
+        };
+    }
+    return {
+        files: await count(`MATCH (n:${NODE} {layer: 'repository', type: 'File'}) RETURN count(n) AS n`),
+        documents: await count(`MATCH (n:${NODE} {language: 'yaml', type: 'Document'}) RETURN count(n) AS n`),
+        nodes: await count(`MATCH (n:${NODE}) RETURN count(n) AS n`),
+        nodesByLanguageAndType: (
+            await db.query(
+                `MATCH (n:${NODE}) RETURN n.layer AS layer, n.language AS language, n.type AS type, count(*) AS n ORDER BY layer, language, type`
+            )
+        ).map((r) => ({ layer: r.layer, language: r.language, type: r.type, count: Number(r.n) })),
+        relationships,
+        references,
+        diagnostics: (
+            await db.query(
+                `MATCH (n:${NODE} {layer: 'diagnostic'}) RETURN n.language AS language, n.name AS code, count(*) AS n ORDER BY language, code`
+            )
+        ).map((r) => ({ language: r.language, code: r.code, count: Number(r.n) })),
+        generationMs: meta.durationMs === undefined ? null : Number(meta.durationMs),
+        databaseBytes: statSync(dbPath).size,
+        meta,
+    };
+}
+
+/** A node with its incoming and outgoing relationships; with no id, the repository and its files. */
+export async function inspect(db: GraphDb, id?: string) {
+    if (!id) {
+        const [repo] = await db.query(
+            `MATCH (n:${NODE} {layer: 'repository', type: 'Repository'}) RETURN n.id AS id, n.name AS name`
+        );
+        const files = await db.query(
+            `MATCH (:${NODE} {layer: 'repository', type: 'Repository'})-[e:CONTAINS]->(n:${NODE}) RETURN n.id AS id, n.name AS path ORDER BY e.idx`
+        );
+        return { repository: repo ?? null, files };
+    }
+    const [node] = await db.query(`MATCH (n:${NODE} {id: $id}) RETURN ${NODE_RET}`, { id });
+    if (!node) return null;
+    const relCols = Object.keys(REL_COLUMNS)
+        .map((c) => `e.${c} AS ${c}`)
+        .join(", ");
+    const side = (q: string) =>
+        db.query(
+            `${q} RETURN label(e) AS rel, m.id AS node, m.type AS type, m.name AS name, ${relCols} ORDER BY rel, idx, node`,
+            { id }
+        );
+    return {
+        node: { ...node, props: node.props ? JSON.parse(node.props as string) : null },
+        outgoing: await side(`MATCH (n:${NODE} {id: $id})-[e]->(m:${NODE})`),
+        incoming: await side(`MATCH (m:${NODE})-[e]->(n:${NODE} {id: $id})`),
+        source: await code(db, node),
+    };
+}
+
+async function code(db: GraphDb, n: Record<string, unknown>) {
+    if (n.file === null || n.startOffset === null) return null;
+    const [s] = await db.query(`MATCH (s:Source {path: $p}) RETURN s.code AS code`, { p: n.file });
+    // Sliced in JS: offsets are UTF-16 units, as in TaintWire's code().
+    return s ? (s.code as string).slice(Number(n.startOffset), Number(n.endOffset)) : null;
+}
+
+/** Every node and relationship, sorted, so the same repository always exports the same bytes. */
+export type Exported = { nodes: Record<string, unknown>[]; edges: Record<string, unknown>[] };
+
+export async function exportGraph(db: GraphDb): Promise<Exported> {
+    const nodes = await db.query(`MATCH (n:${NODE}) RETURN ${NODE_RET} ORDER BY id`);
+    const edges: Record<string, unknown>[] = [];
+    for (const rel of RELATIONS) {
+        const rows = await db.query(
+            `MATCH (a:${NODE})-[e:${rel}]->(b:${NODE}) RETURN a.id AS from, b.id AS to, e.key AS key, e.idx AS idx, e.props AS props`
+        );
+        edges.push(...rows.map((r) => ({ rel, ...r })));
+    }
+    const k = (e: Record<string, unknown>) => JSON.stringify([e.rel, e.from, e.to, e.key, e.idx]);
+    edges.sort((a, b) => (k(a) < k(b) ? -1 : k(a) > k(b) ? 1 : 0));
+    return { nodes: nodes.map((n) => ({ ...n, props: n.props ? JSON.parse(n.props as string) : null })), edges };
+}
+
+export function toDot(graph: Exported): string {
+    const q = (s: unknown) => JSON.stringify(String(s ?? ""));
+    const lines = ["digraph espyal {", "  rankdir=LR;", "  node [shape=box, fontsize=10];"];
+    for (const n of graph.nodes) {
+        const label = [n.type, n.name ?? n.value]
+            .filter((x) => x !== null && x !== undefined)
+            .join("\n")
+            .slice(0, 80);
+        lines.push(
+            `  ${q(n.id)} [label=${q(label)}${n.layer === "ast" ? "" : n.layer === "semantic" ? ", style=filled, fillcolor=lightblue" : ", style=dashed"}];`
+        );
+    }
+    for (const e of graph.edges)
+        lines.push(`  ${q(e.from)} -> ${q(e.to)} [label=${q(e.key ? `${e.rel} ${e.key}` : e.rel)}];`);
+    lines.push("}");
+    return lines.join("\n") + "\n";
+}

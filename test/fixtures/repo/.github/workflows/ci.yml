@@ -1,0 +1,54 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request_target:
+  workflow_dispatch:
+    inputs:
+      level:
+        description: Log level
+        default: info
+permissions:
+  contents: read
+env:
+  GLOBAL: g
+  SHARED: from-workflow
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions: write-all
+    env:
+      SHARED: from-job
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup
+        uses: ./.github/actions/setup
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - id: ver
+        if: github.event_name == 'push'
+        env:
+          SHARED: from-step
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          echo "title=$TITLE"
+          echo "version=1.0" >> "$GITHUB_OUTPUT"
+      - uses: docker://alpine:3.20
+      - uses: ./missing/action
+  test:
+    needs: build
+    if: ${{ success() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/setup
+      - run: npm test
+        shell: bash
+  call:
+    needs: [build, test, nope]
+    uses: ./.github/workflows/reusable.yml
+    with:
+      level: debug
+  remote:
+    uses: octo/shared/.github/workflows/build.yml@v1

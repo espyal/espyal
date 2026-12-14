@@ -1,0 +1,42 @@
+{
+    "name": "espyal",
+    "version": "0.1.0",
+    "description": "Graph-based static analysis engine for CI/CD configuration",
+    "type": "module",
+    "main": "build/index.js",
+    "types": "build/index.d.ts",
+    "bin": {
+        "espyal": "build/cli.js"
+    },
+    "files": [
+        "build"
+    ],
+    "scripts": {
+        "build": "rm -rf build/ && tsc",
+        "test": "vitest run",
+        "lint": "eslint src test && prettier --check src test",
+        "format": "prettier --write src test"
+    },
+    "author": "Shriyans Sudhi",
+    "license": "MIT",
+    "engines": {
+        "node": ">=22"
+    },
+    "dependencies": {
+        "@ladybugdb/core": "0.21.2",
+        "commander": "14.0.0",
+        "yaml": "2.9.1"
+    },
+    "devDependencies": {
+        "@types/node": "24.12.4",
+        "eslint": "10.17.0",
+        "prettier": "3.9.9",
+        "tsx": "4.23.16",
+        "typescript": "5.9.2",
+        "typescript-eslint": "8.75.0",
+        "vitest": "5.1.2"
+    },
+    "overrides": {
+        "tar": "8.1.8"
+    }
+}

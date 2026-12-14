@@ -1,0 +1,10 @@
+on: [push, pull_request]
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps: &steps
+      - uses: actions/checkout@v4
+      - run: make
+  b:
+    runs-on: ubuntu-latest
+    steps: *steps

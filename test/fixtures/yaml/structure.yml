@@ -1,0 +1,16 @@
+top:
+  nested:
+    - a
+    - { b: 1, c: [x, y] }
+literal: |
+  line one
+  line two
+folded: >-
+  folded
+  text
+quoted: "q\"uote"
+base: &base
+  k: v
+ref: *base
+tagged: !!str 42
+empty:

@@ -1,0 +1,55 @@
+# espyal
+
+<p align="center"><img src="assets/logo.png" alt="Espyal" width="360"></p>
+
+Graph-based static analysis engine for CI/CD configuration. Phase 1 parses every YAML file of a repository into a
+graph database: the native YAML AST, plus a GitHub Actions semantic layer (workflows, triggers, jobs, steps, inputs,
+outputs, env, permissions, conditions, and action, reusable workflow and command invocations). It does not detect
+vulnerabilities yet.
+
+## Install
+
+Requires Node.js 22 or later.
+
+```sh
+npm install
+npm run build
+npm link   # optional: puts `espyal` on PATH
+```
+
+## Usage
+
+```sh
+espyal graph generate ./repository --output graph.db   # --force to overwrite
+espyal graph stats graph.db                            # --json for machine output
+espyal graph inspect graph.db                          # repository and files
+espyal graph inspect graph.db <nodeId>                 # one node, its relationships and source
+espyal graph export graph.db --format json             # or --format dot; -o <file>
+```
+
+The database is LadybugDB (embedded, openCypher). Every node lives in one `Node` table:
+
+```cypher
+MATCH (s:Node {type: 'Step'})-[:CALLS_ACTION]->(a:Node {type: 'ExternalReference'})
+RETURN s.file, s.line, a.name
+```
+
+Generation only reads files. It never executes workflows or scripts and never downloads actions.
+
+## Development
+
+```sh
+npm test          # vitest; includes the ci-sast-pilot corpus when ../ci-sast-pilot exists (ESPYAL_PILOT overrides)
+npm run lint      # eslint + prettier --check
+npm run build     # tsc -> build/
+node scripts/corpus-bench.mjs ../ci-sast-pilot/benchmarks graphs [CASE-ID ...]   # timings, sizes, sample DBs
+```
+
+## Documentation
+
+Architecture, graph schema, relationship semantics, CLI reference, the TaintWire comparison and the roadmap are in the
+separate [espyal-docs](../espyal-docs) repository.
+
+## License
+
+MIT, Copyright (c) 2026 Shriyans Sudhi. See [LICENSE](LICENSE).

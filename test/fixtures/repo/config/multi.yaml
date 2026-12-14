@@ -1,0 +1,7 @@
+# two documents
+kind: a
+---
+kind: b
+list:
+  - 1
+  - two
