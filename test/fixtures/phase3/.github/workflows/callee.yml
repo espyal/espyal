@@ -1,0 +1,25 @@
+name: callee
+on:
+  workflow_call:
+    inputs:
+      level:
+        type: string
+      mode:
+        type: string
+        default: fast
+    secrets:
+      token:
+    outputs:
+      result:
+        value: ${{ jobs.work.outputs.out }}
+jobs:
+  work:
+    runs-on: ubuntu-latest
+    outputs:
+      out: ${{ steps.s.outputs.message }}
+    steps:
+      - id: s
+        uses: ./.github/actions/leaf
+        with:
+          text: ${{ inputs.level }}-${{ inputs.mode }}
+      - run: echo "${{ secrets.token }} ${{ secrets.UNDECLARED }}"

@@ -3,7 +3,7 @@
 import { existsSync, rmSync } from "node:fs";
 import lbug from "@ladybugdb/core";
 import type { Graph } from "./graph.js";
-import { META, NODE, NODE_COLUMNS, REL_COLUMNS, RELATIONS, SOURCE } from "./schema.js";
+import { META, NODE, NODE_COLUMNS, REL_COLUMNS, RELATIONS, SCHEMA_VERSION, SOURCE } from "./schema.js";
 import type { Source } from "./generate.js";
 
 const BATCH_SIZE = 5000;
@@ -21,7 +21,23 @@ export class GraphDb {
     static async open(path: string): Promise<GraphDb> {
         if (!existsSync(path)) throw new Error(`espyal: no graph database at ${path}`);
         const db = new lbug.Database(path, BUFFER_POOL, true, true, MAX_DB_SIZE);
-        return new GraphDb(db, new lbug.Connection(db, 2));
+        const out = new GraphDb(db, new lbug.Connection(db, 2));
+        // Refuse a database of another schema version before any other query relies on its tables.
+        let version: unknown = null;
+        try {
+            [{ v: version } = { v: null }] = await out.query(
+                `MATCH (m:${META} {key: 'schemaVersion'}) RETURN m.value AS v`
+            );
+        } catch {
+            version = null; // not an Espyal database, or no Meta table
+        }
+        if (String(version) !== String(SCHEMA_VERSION)) {
+            await out.close();
+            throw new Error(
+                `espyal: ${path} has graph schema version ${version ?? "1 or 2 (not recorded)"}; this espyal reads version ${SCHEMA_VERSION}. Regenerate it with \`espyal graph generate\``
+            );
+        }
+        return out;
     }
 
     /** Create a new database at `path` and load the graph, its sources and run metadata into it. */
@@ -61,7 +77,10 @@ export class GraphDb {
             await out.batched(`COPY ${SOURCE} FROM (UNWIND $rows AS r RETURN r.path, r.text)`, sources);
             await out.batched(
                 `COPY ${META} FROM (UNWIND $rows AS r RETURN r.key, r.value)`,
-                Object.entries(meta).map(([key, value]) => ({ key, value: String(value) }))
+                Object.entries({ ...meta, schemaVersion: SCHEMA_VERSION }).map(([key, value]) => ({
+                    key,
+                    value: String(value),
+                }))
             );
             for (const rel of RELATIONS) {
                 const rows = g.edges.filter((e) => e.rel === rel);

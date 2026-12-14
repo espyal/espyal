@@ -34,3 +34,38 @@ export function helpers(g: Graph, sources: { path: string; text: string }[]) {
     const props = (n: NodeRow) => (n.props ? JSON.parse(n.props) : {});
     return { all, one, out, into, code, props };
 }
+
+/** Every (from layer:type -> to layer:type) a FLOWS_TO edge may connect. */
+export const ALLOWED = [
+    // expression AST and expression results
+    ...["ContextAccess", "IndexAccess", "Literal", "FunctionCall", "Unary", "Binary", "Logical", "Grouping"].flatMap(
+        (a) =>
+            ["IndexAccess", "FunctionCall", "Unary", "Binary", "Logical", "Grouping"]
+                .map((b) => `ast:${a} -> ast:${b}`)
+                .concat(`ast:${a} -> semantic:Expression`)
+    ),
+    ...["EnvVar", "Output", "Argument", "DefaultValue", "MatrixVariable", "Condition", "Script"].map(
+        (x) => `semantic:Expression -> semantic:${x}`
+    ),
+    // declarations into references
+    ...["EnvVar", "Input", "Output", "CallOutput", "MatrixVariable", "ImplicitInput"].flatMap((x) =>
+        ["ContextAccess", "IndexAccess"].map((r) => `semantic:${x} -> ast:${r}`)
+    ),
+    ...["Secret", "Variable", "ContextProperty", "Context"].flatMap((x) =>
+        ["ContextAccess", "IndexAccess"].map((r) => `synthetic:${x} -> ast:${r}`)
+    ),
+    // invocations
+    "semantic:Argument -> semantic:Input",
+    "semantic:Argument -> reference:ExternalReference",
+    "semantic:DefaultValue -> semantic:Input",
+    "semantic:Output -> semantic:CallOutput",
+    "reference:ExternalReference -> semantic:CallOutput",
+    ...["EnvVar", "MatrixVariable", "ImplicitInput", "Input"].map((x) => `semantic:${x} -> semantic:ImplicitInput`),
+    "synthetic:Secret -> semantic:ImplicitInput",
+    "synthetic:Secret -> semantic:Input",
+    "semantic:Input -> semantic:Input",
+    "semantic:ImplicitInput -> semantic:Input",
+    // process environment
+    "semantic:EnvVar -> semantic:EnvironmentEntry",
+    "semantic:ImplicitInput -> semantic:EnvironmentEntry",
+];

@@ -57,6 +57,25 @@ export async function stats(db: GraphDb, dbPath: string) {
             sites: new Set(bindings.map((r) => JSON.parse(r.p as string).site)).size,
         },
     };
+    // Data flow: FLOWS_TO by kind, certainty, invocation role, channel and provenance.
+    const flowRows = await db.query(`MATCH ()-[e:FLOWS_TO]->() RETURN e.props AS p`);
+    const tally = (k: string) => {
+        const out: Record<string, number> = {};
+        for (const r of flowRows) {
+            const v = String(JSON.parse(r.p as string)[k] ?? "-");
+            out[v] = (out[v] ?? 0) + 1;
+        }
+        return Object.fromEntries(Object.entries(out).sort());
+    };
+    const flows = {
+        flows: flowRows.length,
+        byKind: tally("kind"),
+        byCertainty: tally("certainty"),
+        byCall: tally("call"),
+        byChannel: tally("channel"),
+        byVia: tally("via"),
+        byCrosses: tally("crosses"),
+    };
     return {
         files: await count(`MATCH (n:${NODE} {layer: 'repository', type: 'File'}) RETURN count(n) AS n`),
         documents: await count(`MATCH (n:${NODE} {language: 'yaml', type: 'Document'}) RETURN count(n) AS n`),
@@ -69,6 +88,7 @@ export async function stats(db: GraphDb, dbPath: string) {
         relationships,
         references,
         expressions,
+        flows,
         diagnostics: (
             await db.query(
                 `MATCH (n:${NODE} {layer: 'diagnostic'}) RETURN n.language AS language, n.name AS code, count(*) AS n ORDER BY language, code`

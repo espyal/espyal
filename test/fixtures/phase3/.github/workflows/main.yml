@@ -1,0 +1,64 @@
+name: main
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        default: "1.0"
+      enabled:
+        type: boolean
+env:
+  WF: wf-${{ inputs.version }}
+  SHADOW: workflow
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    if: ${{ inputs.enabled }}
+    strategy:
+      matrix:
+        os: [linux, "${{ inputs.version }}"]
+    env:
+      SHADOW: job
+      RELEASE: ${{ format('v{0}', inputs.version) }}
+      CALLER: ${{ github.event.issue.title }}
+    outputs:
+      rel: ${{ steps.a.outputs.message }}
+      other: ${{ steps.b.outputs.message }}
+      cmd: ${{ steps.r.outputs.value }}
+    steps:
+      - id: a
+        uses: ./.github/actions/wrap
+        with:
+          text: ${{ env.RELEASE }}
+      - id: b
+        uses: ./.github/actions/wrap
+        with:
+          text: constant
+        env:
+          CALLER: step-b
+      - id: r
+        run: echo "${{ inputs.version }}"
+        env:
+          VERSION: ${{ inputs.version }}
+      - id: ext
+        uses: actions/thing@v1
+        with:
+          in: ${{ env.WF }}
+      - name: last
+        if: ${{ inputs.enabled && steps.r.outputs.value == 'x' }}
+        run: echo "$SHADOW ${{ steps.ext.outputs.out }} ${{ env.RUNTIME }} ${{ inputs.enabled || 'no' }} ${{ toJSON(fromJSON(steps.r.outputs.value).items[inputs.version]) }}"
+  deploy:
+    needs: build
+    uses: ./.github/workflows/callee.yml
+    with:
+      level: ${{ needs.build.outputs.rel }}
+    secrets: inherit
+  other:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ needs.deploy.outputs.result }} ${{ needs.build.outputs.other }}"
+  after:
+    needs: [deploy]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ needs.deploy.outputs.result }}"

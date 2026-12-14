@@ -1,0 +1,14 @@
+name: second
+on: push
+jobs:
+  call:
+    uses: ./.github/workflows/callee.yml
+    with:
+      level: fixed
+    secrets:
+      token: ${{ secrets.DEPLOY }}
+  use:
+    needs: call
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ needs.call.outputs.result }}"

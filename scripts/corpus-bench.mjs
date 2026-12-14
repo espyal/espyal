@@ -5,7 +5,7 @@
 // repositories ever share a graph, so nothing can resolve across them.
 import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { generate, GraphDb } from "../build/index.js";
+import { FlowGraph, generate, GraphDb } from "../build/index.js";
 
 const [root, outDir, ...cases] = process.argv.slice(2);
 if (!root || !outDir) throw new Error("usage: corpus-bench.mjs <benchmarks dir> <out dir> [case ... | --all]");
@@ -54,6 +54,34 @@ const bindings = {
     cyclic: 0,
 };
 const boundaries = { externalCallees: 0, externalInputIdentities: 0, externalOutputIdentities: 0, opaqueScripts: 0 };
+// Data flow: FLOWS_TO by property; categories; boundaries; and context-sensitive traversal cost and outcomes.
+const flows = {
+    total: 0,
+    interFile: 0,
+    localInterAction: 0,
+    localInterWorkflow: 0,
+    externalArguments: 0,
+    externalOutputs: 0,
+    byKind: {},
+    byCertainty: {},
+    byCall: {},
+    byChannel: {},
+    byVia: {},
+    byCrosses: {},
+};
+const flowNodes = { environmentEntries: 0, commandOutputs: 0, implicitInputs: 0, implicitInputsBound: 0 };
+const traversal = {
+    traces: 0,
+    ms: 0,
+    maxMs: 0,
+    paths: 0,
+    contextDependentPaths: 0,
+    states: 0,
+    incomplete: 0,
+    sinks: {},
+    endKinds: {},
+};
+const tally = (m, k) => (m[k ?? "-"] = (m[k ?? "-"] ?? 0) + 1);
 let maxMs = 0;
 for (const [, , , d] of dirs) {
     const { graph, summary } = generate(d);
@@ -118,6 +146,58 @@ for (const [, , , d] of dirs) {
             if (!ext) sites.local.add(p.site);
         }
     }
+    const implicitBound = new Set();
+    for (const e of graph.edges) {
+        if (e.rel !== "FLOWS_TO") continue;
+        const p = JSON.parse(e.props);
+        flows.total++;
+        const [a, b] = [graph.node(e.from), graph.node(e.to)];
+        if (a.file && b.file && a.file !== b.file) flows.interFile++;
+        if (p.call && b.type === "ExternalReference") flows.externalArguments++;
+        else if (p.call && a.type === "ExternalReference") flows.externalOutputs++;
+        else if (p.crosses === "action") flows.localInterAction++;
+        else if (p.crosses === "workflow") flows.localInterWorkflow++;
+        tally(flows.byKind, p.kind);
+        tally(flows.byCertainty, p.certainty);
+        tally(flows.byCall, p.call);
+        tally(flows.byChannel, p.channel);
+        tally(flows.byVia, p.via);
+        tally(flows.byCrosses, p.crosses);
+        if (b.type === "ImplicitInput") implicitBound.add(b.id);
+    }
+    for (const n of graph.nodes.values()) {
+        if (n.type === "EnvironmentEntry") flowNodes.environmentEntries++;
+        if (n.type === "CallOutput" && n.props.includes('"provider":"command"')) flowNodes.commandOutputs++;
+        if (n.type === "ImplicitInput") flowNodes.implicitInputs++;
+    }
+    flowNodes.implicitInputsBound += implicitBound.size;
+    // Backward from every sink (a node values flow into and not out of): where do its values come from?
+    const f = FlowGraph.fromGraph(graph);
+    const hasIn = new Set();
+    const hasOut = new Set();
+    for (const e of graph.edges)
+        if (e.rel === "FLOWS_TO") {
+            hasIn.add(e.to);
+            hasOut.add(e.from);
+        }
+    for (const n of graph.nodes.values()) {
+        if (!hasIn.has(n.id) || hasOut.has(n.id)) continue;
+        tally(traversal.sinks, n.type === "Expression" ? "Expression (field)" : n.type);
+        const t0 = performance.now();
+        const r = f.trace({ to: [n.id] });
+        const ms = performance.now() - t0;
+        traversal.traces++;
+        traversal.ms += ms;
+        traversal.maxMs = Math.max(traversal.maxMs, ms);
+        traversal.states += r.states;
+        traversal.incomplete += r.incomplete.length;
+        for (const p of r.paths) {
+            if (p.hops === 0) continue; // nothing flows in
+            traversal.paths++;
+            if (p.contextDependent) traversal.contextDependentPaths++;
+            tally(traversal.endKinds, p.end.kind);
+        }
+    }
     bindings.localSitesWithBindings += sites.local.size;
     bindings.externalSites += sites.external.size;
 }
@@ -132,6 +212,9 @@ console.log(
             nonExactReasons: Object.fromEntries(Object.entries(reasons).sort((a, b) => b[1] - a[1])),
             bindings,
             boundaries,
+            flows,
+            flowNodes,
+            traversal: { ...traversal, ms: Math.round(traversal.ms), maxMs: Math.round(traversal.maxMs * 10) / 10 },
         },
         null,
         2

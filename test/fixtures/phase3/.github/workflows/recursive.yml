@@ -1,0 +1,13 @@
+name: recursive
+on: push
+env:
+  DEPTH: one
+jobs:
+  r:
+    runs-on: ubuntu-latest
+    steps:
+      - id: start
+        uses: ./.github/actions/rec
+        with:
+          n: ${{ github.sha }}
+      - run: echo "${{ steps.start.outputs.out }}"

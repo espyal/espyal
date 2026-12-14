@@ -2,6 +2,7 @@
 import { existsSync, statSync, writeFileSync } from "node:fs";
 import { Command } from "commander";
 import { exportGraph, inspect, stats, toDot } from "./commands.js";
+import { FlowGraph, type FlowPath, type TraceResult } from "./flow.js";
 import { generate } from "./generate.js";
 import { SCHEMA_SOURCE } from "./gha/schema.js";
 import { GraphDb } from "./store.js";
@@ -94,10 +95,63 @@ graph
             console.log(
                 `bindings: ${x.bindings.inputs} input, ${x.bindings.outputs} output, at ${x.bindings.sites} invocation site(s)`
             );
+            const f = s.flows;
+            console.log(
+                `\ndata flow: ${f.flows} FLOWS_TO, ${s.relationships.READS} READS, ${s.relationships.WRITES} WRITES`
+            );
+            for (const [k, by] of Object.entries({
+                kind: f.byKind,
+                certainty: f.byCertainty,
+                call: f.byCall,
+                channel: f.byChannel,
+            }))
+                console.log(
+                    `  ${k}: ${Object.entries(by)
+                        .map(([x, n]) => `${x} ${n}`)
+                        .join(", ")}`
+                );
             console.log("\ndiagnostics:");
             if (!s.diagnostics.length) console.log("  none");
             for (const x of s.diagnostics) row(x.count, `${x.language} ${x.code}`);
         })
+    );
+
+graph
+    .command("flow <db>")
+    .description("Context-sensitive data-flow paths from a node, to a node, or between nodes")
+    .option("--from <ids...>", "Start node id(s): forward, to every place the value stops")
+    .option("--to <ids...>", "End node id(s): backward, from every origin (with --from: paths between)")
+    .option("--context <sites>", "Comma-separated invocation sites (Step / Job ids, outermost first) to start in")
+    .option("--max-depth <n>", "Most hops per path", "100")
+    .option("--max-call-depth <n>", "Most nested invocations on a path", "8")
+    .option("--max-paths <n>", "Most paths to print", "200")
+    .option("--format <format>", "text or json", "text")
+    .action(
+        (
+            db: string,
+            o: {
+                from?: string[];
+                to?: string[];
+                context?: string;
+                maxDepth: string;
+                maxCallDepth: string;
+                maxPaths: string;
+                format: string;
+            }
+        ) =>
+            withDb(db, async (d) => {
+                if (!["json", "text"].includes(o.format)) throw new Error(`unknown format ${o.format} (text, json)`);
+                const fg = await FlowGraph.fromDb(d);
+                const r = fg.trace({
+                    from: o.from,
+                    to: o.to,
+                    context: o.context ? o.context.split(",") : [],
+                    maxDepth: Number(o.maxDepth),
+                    maxCallDepth: Number(o.maxCallDepth),
+                    maxPaths: Number(o.maxPaths),
+                });
+                out(o.format === "json" ? JSON.stringify(r, null, 2) + "\n" : flowText(fg, r));
+            })
     );
 
 graph
@@ -112,6 +166,49 @@ graph
             out(opts.format === "dot" ? toDot(g) : JSON.stringify(g, null, 2) + "\n", opts.output);
         })
     );
+
+function flowText(fg: FlowGraph, r: TraceResult) {
+    const at = (id: string) => {
+        const n = fg.nodes.get(id)!;
+        const where = n.file ? ` ${n.file}:${n.line}:${n.col}` : "";
+        const label = n.name ?? n.value;
+        return `${n.type}${label !== null ? ` ${JSON.stringify(label)}` : ""}${where}`;
+    };
+    const ctx = (c: string[]) => (c.length ? c.map(at).join(" > ") : "(none)");
+    const lines = [
+        `${r.direction} ${r.from.length ? `from ${r.from.map(at).join(", ")}` : ""}${r.from.length && r.to.length ? " " : ""}${r.to.length ? `to ${r.to.map(at).join(", ")}` : ""}`,
+        `${r.paths.length} path(s)${r.truncated ? " (truncated)" : ""}, ${r.states} state(s) visited, starting context ${ctx(r.context)}`,
+    ];
+    r.paths.forEach((p: FlowPath, i) => {
+        lines.push(
+            "",
+            `path ${i + 1}: ${p.hops} hop(s), ${p.certainty}${p.contextDependent ? ", context-dependent" : ""}; ends: ${p.end.kind} (${p.end.detail})`
+        );
+        let last = "";
+        p.nodes.forEach((n, j) => {
+            const c = n.context.join(",");
+            if (c !== last || j === 0) lines.push(`    context: ${ctx(n.context)}`);
+            last = c;
+            lines.push(`  ${at(n.id)}${n.resolution ? ` [${n.resolution}]` : ""}`);
+            const e = p.edges[j];
+            if (!e) return;
+            const extra = [
+                e.call && `${e.call} ${e.site}`,
+                e.channel,
+                e.function && `${e.function} arg ${e.arg}`,
+                e.unknownCaller && "unknown caller",
+            ]
+                .filter(Boolean)
+                .join(", ");
+            lines.push(`    | ${e.kind} ${e.certainty} via ${e.via}${extra ? ` (${extra})` : ""}`);
+        });
+    });
+    if (r.incomplete.length) {
+        lines.push("", "incomplete:");
+        for (const x of r.incomplete) lines.push(`  ${at(x.node)}: ${x.reason}`);
+    }
+    return lines.join("\n") + "\n";
+}
 
 program.parseAsync().catch((e: Error) => {
     console.error(`[!] ${e.message}`);

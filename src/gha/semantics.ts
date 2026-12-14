@@ -58,6 +58,7 @@ type StepInfo = {
     sid: string | null;
     index: number;
     run: boolean;
+    script: { id: string; scalar: string } | null; // the run command and its YAML scalar
     callee: Callee | null;
     env: Env;
     outer: Env;
@@ -92,7 +93,31 @@ type Definition = Workflow | Action;
 /** Where an expression is evaluated: its definition, and its job and step when it has them; `depth` is its path length. */
 type Scope = { def: Definition; job?: JobInfo; step?: StepInfo; depth: number };
 
+type FlowOpts = { certainty?: string; crosses?: string; conditional?: boolean; via?: string };
+
+/** Nodes whose value can flow into an expression reference. Platform and external identities (synthetic) are
+ * sources only; Context nodes only for the platform and external contexts (`toJSON(github)`), never env / inputs /
+ * steps / needs / jobs / matrix, whose Context stands for an aggregate or an unknown member. */
+const VALUE_TYPES = new Set([
+    "EnvVar",
+    "Input",
+    "Output",
+    "CallOutput",
+    "MatrixVariable",
+    "Secret",
+    "Variable",
+    "ContextProperty",
+    "ImplicitInput",
+]);
+
 export function githubActions(g: Graph, files: GhaFile[]) {
+    const isValueSource = (id: string) => {
+        const n = g.node(id);
+        return (
+            VALUE_TYPES.has(n.type) ||
+            (n.type === "Context" && ["github", "runner", "external"].includes(g.props(id).provider as string))
+        );
+    };
     const v = new YamlView(g);
     const locs = new Map(files.map((f) => [f.path, locator(f.text)]));
     const texts = new Map(files.map((f) => [f.path, f.text]));
@@ -154,6 +179,11 @@ export function githubActions(g: Graph, files: GhaFile[]) {
     const calls: { from: Definition; to: Definition; edge: EdgeRow; site: string }[] = [];
     const callOutputs = new Map<string, string>(); // site \0 lower-cased output name -> CallOutput
     const siteUses = new Map<string, string>(); // site -> the AST node of its `uses` value
+    const siteScopes = new Map<string, Scope>(); // invocation site (Step / Job with uses) -> where it is evaluated
+    const inheritSites = new Set<string>(); // jobs that call a reusable workflow with `secrets: inherit`
+    // Implicit inputs: values a definition receives from its caller without a declared input (a composite action's
+    // caller environment and matrix; a reusable workflow's inherited secrets). def id \0 context \0 name -> node.
+    const implicits = new Map<string, { def: Definition; context: string; name: string; id: string }>();
 
     // 1. One Workflow / Action node per file, so references between files resolve whatever the file order.
     for (const f of files) {
@@ -213,7 +243,9 @@ export function githubActions(g: Graph, files: GhaFile[]) {
     for (const d of defs) if (d.kind === "action") actionBody(d);
     // 4. Expressions, and what their references resolve to.
     for (const d of defs) expressions(d);
-    // 5. Invocation cycles (a definition that reaches itself through local uses).
+    // 5. Implicit inputs (caller environment, matrix, inherited secrets) bound at each local invocation site.
+    implicitBindings();
+    // 6. Invocation cycles (a definition that reaches itself through local uses).
     cycles();
 
     function workflowInterface(wf: Workflow) {
@@ -324,10 +356,22 @@ export function githubActions(g: Graph, files: GhaFile[]) {
             matrix(info, j.value, wf.doc, path);
             const uses = v.get(j.value, "uses");
             if (uses) {
+                siteScopes.set(job, { def: wf, job: info, depth: path.length });
                 info.callee = invoke(job, uses.value, "workflow", wf);
                 bind(job, j.value, uses.value, info.callee, "workflow", wf.doc, path);
             }
-            info.steps = steps(job, v.get(j.value, "steps")?.value ?? null, info.env, wf, info, [...path, "steps"]);
+            info.steps = steps(
+                job,
+                v.get(j.value, "steps")?.value ?? null,
+                info.env,
+                wf,
+                info,
+                [...path, "steps"],
+                [
+                    [j.value, "job"],
+                    [root, "workflow"],
+                ]
+            );
         }
     }
 
@@ -346,7 +390,8 @@ export function githubActions(g: Graph, files: GhaFile[]) {
         env: Env,
         def: Definition,
         job: JobInfo | undefined,
-        base: Path
+        base: Path,
+        runDefaults: [string | null, string][] = []
     ): StepInfo[] {
         let prev: string | null = null;
         return v.items(seq).map((s, i) => {
@@ -371,22 +416,39 @@ export function githubActions(g: Graph, files: GhaFile[]) {
                 sid: sid?.toLowerCase() ?? null,
                 index: i,
                 run: !uses && !!run,
+                script: null,
                 callee: null,
                 env: scoped,
                 outer: env,
             };
             scopes.set(key(def.doc, path), { def, job, step: info, depth: path.length });
             if (uses) {
+                siteScopes.set(step, { def, job, step: info, depth: path.length });
                 info.callee = invoke(step, uses.value, "action", def);
                 bind(step, s, uses.value, info.callee, "action", def.doc, path);
             }
             if (run?.value && v.isScalar(run.value)) {
                 // The command is opaque: only its `${{ }}` expressions are analysed (HAS_EXPRESSION from the Script).
+                // Shell and working directory: the step's own, else `defaults.run` of the job, else of the workflow.
+                const setting = (name: string) => {
+                    const own = v.str(v.get(s, name)?.value ?? null);
+                    if (own !== null) return [own, "step"];
+                    for (const [m, from] of runDefaults) {
+                        const d = v.str(
+                            v.get(v.get(v.get(m, "defaults")?.value ?? null, "run")?.value ?? null, name)?.value ?? null
+                        );
+                        if (d !== null) return [d, from];
+                    }
+                    return [null, undefined];
+                };
+                const [shell, shellFrom] = setting("shell");
+                const [workingDirectory, workingDirectoryFrom] = setting("working-directory");
                 const script = sem("Script", run.value, step, {
-                    props: { shell: v.str(v.get(s, "shell")?.value ?? null), opaque: true },
+                    props: { shell, shellFrom, workingDirectory, workingDirectoryFrom, opaque: true },
                 });
                 g.addEdge("EXECUTES", step, script);
                 reg(def.doc, [...path, "run"], script);
+                info.script = { id: script, scalar: run.value };
             }
             return info;
         });
@@ -476,6 +538,11 @@ export function githubActions(g: Graph, files: GhaFile[]) {
                 for (const x of v.entries(item))
                     if (!entries.some((t) => t.key === x.key))
                         add(x, `${job.id}/include/${k}/${x.key}`, [...base, "include", k, x.key ?? ""], "include");
+                    else if (x.key !== null) {
+                        // An include value of an existing variable is one more value of that variable.
+                        const [existing] = job.matrix.vars.get(x.key.toLowerCase()) ?? [];
+                        if (existing) reg(doc, [...base, "include", k, x.key], existing);
+                    }
             });
         });
     }
@@ -546,6 +613,7 @@ export function githubActions(g: Graph, files: GhaFile[]) {
             if (v.isScalar(s) && v.str(s) === "inherit") {
                 // Every secret of the caller: an abstract set, bound to each secret the callee declares.
                 inherit = sem("Argument", s, `${site}/secrets`, { name: "inherit", props: { kind: "inherit" } });
+                inheritSites.add(site);
                 g.addEdge("DECLARES", site, inherit, { key: "secrets" });
                 reg(doc, [...path, "secrets"], inherit);
             } else argsOf("secrets", "secret");
@@ -757,7 +825,7 @@ export function githubActions(g: Graph, files: GhaFile[]) {
                             `${fn.name}() is not available in ${field.def}`,
                             "error"
                         );
-                for (const r of parsed.references) resolve(r, sc, field, allowed.contexts, path);
+                for (const r of parsed.references) resolve(r, sc, field, allowed.contexts, path, id);
             });
         });
         if (!complete)
@@ -787,16 +855,48 @@ export function githubActions(g: Graph, files: GhaFile[]) {
      * closest known entity is the target), unresolved (target: an UnresolvedReference) or invalid (the context, or the
      * named declaration, is not visible here; target: the Context, never the inaccessible declaration).
      */
-    function resolve(ref: Reference, sc: Scope, field: Field, contexts: Set<string>, path: Path) {
+    function resolve(ref: Reference, sc: Scope, field: Field, contexts: Set<string>, path: Path, expr: string) {
         const c = ref.context;
         const segs = ref.segs;
         let k = 0;
-        const emit = (target: string, resolution: string, extra: Record<string, unknown> = {}) =>
+        /** The value of `src` reaches the reference: FLOWS_TO src -> reference, and the expression READS src. */
+        const flowFrom = (src: string, f: FlowOpts & { resolution?: string; member?: string } = {}) => {
+            g.addEdge("FLOWS_TO", src, ref.node, {
+                props: {
+                    kind: f.member ? "member" : "value",
+                    certainty: f.certainty ?? (f.conditional ? "conditional" : "definite"),
+                    via: f.via ?? "REFERS_TO",
+                    crosses: f.crosses,
+                    member: f.member,
+                },
+            });
+            g.addEdge("READS", expr, src, { key: ref.path, props: { access: ref.node, resolution: f.resolution } });
+        };
+        /** REFERS_TO the target; and, unless `f` is false, the value flow its resolution warrants (see flowFrom). */
+        const emit = (
+            target: string,
+            resolution: string,
+            extra: Record<string, unknown> = {},
+            f: FlowOpts | false = {}
+        ) => {
             g.addEdge("REFERS_TO", ref.node, target, {
                 key: ref.path,
                 idx: k++,
                 props: { resolution, context: c, ...extra },
             });
+            if (f === false || !isValueSource(target)) return;
+            const member = extra.member as string | undefined;
+            if (resolution === "exact" || resolution === "external") flowFrom(target, { ...f, member, resolution });
+            else if (resolution === "multiple") flowFrom(target, { ...f, certainty: "possible", member, resolution });
+            else if (resolution === "dynamic" && g.node(target).type === "ContextProperty")
+                // Only a known prefix: some part of it, chosen at run time.
+                flowFrom(target, {
+                    ...f,
+                    certainty: "possible",
+                    member: (extra.unresolved as string) ?? "?",
+                    resolution,
+                });
+        };
         const missing = (reason: string) =>
             emit(
                 sem(
@@ -850,7 +950,18 @@ export function githubActions(g: Graph, files: GhaFile[]) {
                     return emit(secret(), "multiple", { member });
                 }
                 if (decl) return emit(decl, "exact", { member });
-                return emit(secret(), token ? "exact" : "external", { member });
+                if (token || sc.def.kind !== "workflow" || !sc.def.callable)
+                    return emit(secret(), token ? "exact" : "external", { member });
+                // A reusable workflow sees an undeclared secret only when its caller passes `secrets: inherit` (an
+                // implicit input bound at those sites); a repository secret only when another event triggers it.
+                const both = sc.def.otherTriggers;
+                emit(secret(), "external", { member }, both ? { certainty: "possible" } : false);
+                return flowFrom(implicit(sc.def, "secrets", name.toUpperCase()), {
+                    certainty: both ? "possible" : undefined,
+                    member,
+                    via: "implicit",
+                    resolution: "external",
+                });
             }
             case "inputs": {
                 const found =
@@ -872,11 +983,18 @@ export function githubActions(g: Graph, files: GhaFile[]) {
                         : sc.step.env
                     : (sc.job?.env ?? (sc.def.kind === "workflow" ? sc.def.env : {}));
                 if (Object.hasOwn(visible, name)) return emit(visible[name], "exact", { member: rest(1) });
-                if (sc.def.kind === "action")
-                    return emit(contextNode(c), "dynamic", {
+                if (sc.def.kind === "action") {
+                    emit(contextNode(c), "dynamic", {
                         unresolved: rest(0),
                         reason: "not declared in the action; the calling step's environment applies",
                     });
+                    // The calling step's variable, bound per invocation site.
+                    return flowFrom(implicit(sc.def, "env", name), {
+                        member: rest(1),
+                        via: "implicit",
+                        resolution: "dynamic",
+                    });
+                }
                 const earlier = sc.step ? sc.step.index > 0 : afterSteps && !!sc.job?.steps.length;
                 if (earlier)
                     return emit(contextNode(c), "runtime", {
@@ -920,8 +1038,16 @@ export function githubActions(g: Graph, files: GhaFile[]) {
                 return missing(`no job ${name} in this workflow`);
             }
             case "matrix": {
-                if (!sc.job)
-                    return emit(contextNode(c), "dynamic", { unresolved: rest(0), reason: "the calling job's matrix" });
+                if (!sc.job) {
+                    emit(contextNode(c), "dynamic", { unresolved: rest(0), reason: "the calling job's matrix" });
+                    if (sc.def.kind === "action" && name !== null)
+                        flowFrom(implicit(sc.def, "matrix", name.toLowerCase()), {
+                            member: rest(1),
+                            via: "implicit",
+                            resolution: "dynamic",
+                        });
+                    return;
+                }
                 const vars = sc.job.matrix.vars;
                 const found = name === null ? [...vars.values()].flat() : (vars.get(name.toLowerCase()) ?? []);
                 if (found.length) {
@@ -941,6 +1067,7 @@ export function githubActions(g: Graph, files: GhaFile[]) {
 
         function stepMember(s: StepInfo, more: Seg[], resolution: string) {
             const [m0, m1] = more;
+            const f = { crosses: "step", conditional: g.out(s.id, "HAS_CONDITION").length > 0 };
             if (!m0) return emit(s.id, resolution);
             if (m0.kind !== "static") return emit(s.id, "dynamic", { unresolved: render("", more).slice(1) });
             const member = m0.name.toLowerCase();
@@ -948,10 +1075,11 @@ export function githubActions(g: Graph, files: GhaFile[]) {
             if (member !== "outputs") return missing(`a step has no property ${m0.name}`);
             if (!m1) return emit(s.id, resolution, { member });
             if (m1.kind !== "static") return emit(s.id, "dynamic", { unresolved: render("", more).slice(1) });
-            return callOutput(s.id, s.callee, s.run, m1.name, more, resolution);
+            return callOutput(s.id, s.callee, s.run ? s : null, m1.name, more, resolution, f);
         }
         function jobMember(j: JobInfo, more: Seg[], resolution: string) {
             const [m0, m1] = more;
+            const f = { crosses: "job", conditional: g.out(j.id, "HAS_CONDITION").length > 0 };
             if (!m0) return emit(j.id, resolution);
             if (m0.kind !== "static") return emit(j.id, "dynamic", { unresolved: render("", more).slice(1) });
             const member = m0.name.toLowerCase();
@@ -961,37 +1089,146 @@ export function githubActions(g: Graph, files: GhaFile[]) {
             if (m1.kind !== "static") return emit(j.id, "dynamic", { unresolved: render("", more).slice(1) });
             if (!j.callee) {
                 const o = j.outputs.get(m1.name.toLowerCase());
-                return o ? emit(o, resolution) : missing(`the job declares no output ${m1.name}`);
+                return o ? emit(o, resolution, {}, f) : missing(`the job declares no output ${m1.name}`);
             }
-            return callOutput(j.id, j.callee, false, m1.name, more, resolution);
+            return callOutput(j.id, j.callee, null, m1.name, more, resolution, f);
         }
         function callOutput(
             site: string,
             callee: Callee | null,
-            run: boolean,
+            run: StepInfo | null,
             out: string,
             more: Seg[],
-            resolution: string
+            resolution: string,
+            f: FlowOpts
         ) {
             const member = more.length > 2 ? render("", more.slice(2)).slice(1) : undefined;
-            if (run)
-                return emit(site, "runtime", {
+            if (run) {
+                emit(site, "runtime", {
                     unresolved: `outputs.${out}`,
                     reason: "set by an opaque command through GITHUB_OUTPUT",
                 });
+                // The output's value: an opaque node the command may write; nothing flows into it.
+                if (run.script) flowFrom(commandOutput(run, out), { ...f, member, resolution: "runtime" });
+                return;
+            }
             if (!callee || callee.kind === "unresolved") return missing("the callee could not be resolved");
             if (callee.kind === "dynamic")
                 return emit(site, "dynamic", {
                     unresolved: `outputs.${out}`,
                     reason: "the callee is chosen by an expression",
                 });
-            if (callee.kind === "external") return emit(externalOutput(site, callee, out), "external", { member });
+            if (callee.kind === "external") return emit(externalOutput(site, callee, out), "external", { member }, f);
             const co = callOutputs.get(`${site}\0${out.toLowerCase()}`);
-            return co ? emit(co, resolution, { member }) : missing(`the callee declares no output ${out}`);
+            return co ? emit(co, resolution, { member }, f) : missing(`the callee declares no output ${out}`);
         }
     }
 
-    // 5. Strongly connected components of the local invocation graph (Tarjan): an invocation inside one is cyclic.
+    /** An output of a run step: written, if at all, by the opaque command (GITHUB_OUTPUT). Created when referenced. */
+    function commandOutput(s: StepInfo, name: string) {
+        const k = `${s.id}\0${name.toLowerCase()}`;
+        const known = callOutputs.get(k);
+        if (known) return known;
+        const co = sem("CallOutput", s.script!.scalar, `${s.id}/out/${name.toLowerCase()}`, {
+            name,
+            props: { provider: "command", opaque: true },
+        });
+        g.addEdge("DECLARES", s.id, co, { key: name });
+        // May write: no flow from the command (or its inputs) into the value is claimed.
+        g.addEdge("WRITES", s.script!.id, co, {
+            key: name,
+            props: { certainty: "possible", channel: "GITHUB_OUTPUT" },
+        });
+        callOutputs.set(k, co);
+        return co;
+    }
+
+    /** A value `def` receives from whoever invokes it, under `context.name`; bound at each site by implicitBindings. */
+    function implicit(def: Definition, context: string, name: string) {
+        const k = `${def.id}\0${context}\0${name}`;
+        const known = implicits.get(k);
+        if (known) return known.id;
+        const id = sem("ImplicitInput", def.doc, `${def.id}/${context}/${name}`, {
+            name,
+            props: { context, provider: "caller" },
+        });
+        g.addEdge("DECLARES", def.id, id, { key: `${context}.${name}` });
+        implicits.set(k, { def, context, name, id });
+        return id;
+    }
+
+    /**
+     * Bind every implicit input at every local site invoking its definition: a call-entry FLOWS_TO (not BINDS_INPUT,
+     * which binds declared arguments) from what the caller has under
+     * that name (its step's EnvVar, its job's MatrixVariables, its secret declaration or the repository Secret), or
+     * from the caller's own implicit input when the caller is itself a composite action / reusable workflow. Inherited
+     * secrets the callee declares are bound the same way. Worklist: binding may create the caller's implicit inputs.
+     */
+    function implicitBindings() {
+        const sources = (site: string, context: string, name: string): string[] => {
+            const sc = siteScopes.get(site)!;
+            if (context === "env") {
+                const own = sc.step && Object.hasOwn(sc.step.env, name) ? sc.step.env[name] : null;
+                if (own) return [own];
+                return sc.def.kind === "action" ? [implicit(sc.def, "env", name)] : [];
+            }
+            if (context === "matrix") {
+                if (sc.job) return sc.job.matrix.vars.get(name) ?? [];
+                return sc.def.kind === "action" ? [implicit(sc.def, "matrix", name)] : [];
+            }
+            // secrets, at a job with `secrets: inherit`: what `secrets.<name>` is in the caller.
+            const repo = () =>
+                synthetic("Secret", name, { provider: name === "GITHUB_TOKEN" ? "github" : "external" }, "secrets");
+            if (name === "GITHUB_TOKEN" || sc.def.kind !== "workflow") return [repo()];
+            // As in resolve(): the declaration, else what the caller itself inherits; plus the repository secret
+            // when the caller also runs as a top-level workflow.
+            const decl = sc.def.secrets.get(name.toLowerCase());
+            const passed = decl ?? (sc.def.callable ? implicit(sc.def, "secrets", name) : null);
+            return [...(passed ? [passed] : []), ...(sc.def.otherTriggers || !sc.def.callable ? [repo()] : [])];
+        };
+        const bound = new Set<string>();
+        const bindAll = (
+            site: string,
+            target: string,
+            context: string,
+            name: string,
+            extra: Record<string, unknown>
+        ) => {
+            const all = sources(site, context, name);
+            for (const src of all)
+                g.addEdge("FLOWS_TO", src, target, {
+                    key: name,
+                    props: {
+                        kind: "value",
+                        certainty: all.length > 1 ? "possible" : "definite",
+                        via: "implicit",
+                        call: "enter",
+                        site,
+                        implicit: context,
+                        ...extra,
+                    },
+                });
+        };
+        // Declared secrets of reusable workflows called with `secrets: inherit`.
+        for (const c of calls) {
+            if (!inheritSites.has(c.site) || c.to.kind !== "workflow") continue;
+            for (const [, secret] of c.to.secrets)
+                bindAll(c.site, secret, "secrets", g.node(secret).name!.toUpperCase(), { inherited: true });
+        }
+        for (let done = 0; done !== implicits.size;) {
+            done = implicits.size;
+            for (const im of [...implicits.values()])
+                for (const c of calls) {
+                    const k = `${im.id}\0${c.site}`;
+                    if (c.to !== im.def || bound.has(k)) continue;
+                    if (im.context === "secrets" && !inheritSites.has(c.site)) continue;
+                    bound.add(k);
+                    bindAll(c.site, im.id, im.context, im.name, {});
+                }
+        }
+    }
+
+    // 6. Strongly connected components of the local invocation graph (Tarjan): an invocation inside one is cyclic.
     // Nothing is expanded per invocation, so a cycle cannot cause unbounded work; it is only reported.
     function cycles() {
         const succ = new Map<string, string[]>();

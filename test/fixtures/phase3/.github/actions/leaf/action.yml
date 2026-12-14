@@ -1,0 +1,12 @@
+name: leaf
+inputs:
+  text:
+    description: the text
+outputs:
+  message:
+    value: ${{ inputs.text }}
+runs:
+  using: composite
+  steps:
+    - run: echo "${{ inputs.text }} ${{ matrix.os }}"
+      shell: bash

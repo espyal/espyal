@@ -1,0 +1,20 @@
+name: wrap
+inputs:
+  text:
+    required: true
+  prefix:
+    default: "> "
+outputs:
+  message:
+    value: ${{ steps.inner.outputs.message }}
+runs:
+  using: composite
+  steps:
+    - id: inner
+      uses: ./.github/actions/leaf
+      with:
+        text: ${{ inputs.prefix }}${{ inputs.text }}
+    - run: echo "${{ env.CALLER }}"
+      shell: bash
+      env:
+        LOCAL: ${{ inputs.text }}

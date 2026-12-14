@@ -6,6 +6,9 @@ import { createHash } from "node:crypto";
 export const NODE = "Node";
 export const SOURCE = "Source"; // file text, so locations can be sliced back to code
 export const META = "Meta"; // facts about the generation run (duration, counts), as key/value strings
+/** Version of the tables and relationship vocabulary; stored in Meta.schemaVersion. Databases of another version are
+ * refused on open. 1: Phase 1, 2: Phase 2 (neither recorded it), 3: data flow (READS, WRITES, FLOWS_TO). */
+export const SCHEMA_VERSION = 3;
 
 // `end` is a Cypher keyword, hence *Offset (as in TaintWire).
 export const NODE_COLUMNS = {
@@ -61,6 +64,10 @@ export const RELATIONS = [
     "HAS_DEFAULT",
     "BINDS_INPUT",
     "BINDS_OUTPUT",
+    // data flow (TaintWire's names): access and value propagation
+    "READS",
+    "WRITES",
+    "FLOWS_TO",
 ] as const;
 export type Rel = (typeof RELATIONS)[number];
 

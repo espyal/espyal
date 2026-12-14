@@ -2,6 +2,7 @@
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { Graph, locator } from "./graph.js";
+import { dataflow } from "./gha/dataflow.js";
 import { githubActions, type GhaFile } from "./gha/semantics.js";
 import { nodeId } from "./schema.js";
 import { ingestYaml } from "./yaml/frontend.js";
@@ -59,6 +60,7 @@ export function buildGraph(sources: Source[], name: string): { graph: Graph; sum
         gha.push({ ...s, ...r });
     });
     githubActions(g, gha);
+    dataflow(g);
     const dangling = g.dangling();
     if (dangling.length)
         throw new Error(`espyal: ${dangling.length} dangling relationship(s), first ${JSON.stringify(dangling[0])}`);

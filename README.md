@@ -6,8 +6,9 @@ Graph-based static analysis engine for CI/CD configuration. It parses every YAML
 database: the native YAML AST; a GitHub Actions semantic layer (workflows, triggers, jobs, steps, inputs, outputs, env,
 permissions, conditions, and action, reusable workflow and command invocations); the native AST of every `${{ }}`
 expression, parsed with GitHub's own expression parser; what each expression reference resolves to under GitHub's
-context-availability rules; and per-invocation bindings of local action and reusable workflow inputs and outputs. It
-does not detect vulnerabilities yet.
+context-availability rules; per-invocation bindings of local action and reusable workflow inputs and outputs; and
+data flow (`READS`, `WRITES`, `FLOWS_TO`) through expressions, environments and invocations, with a context-sensitive
+traversal that matches every return to its call. Commands stay opaque. It does not detect vulnerabilities yet.
 
 ## Install
 
@@ -26,6 +27,8 @@ espyal graph generate ./repository --output graph.db   # --force to overwrite
 espyal graph stats graph.db                            # --json for machine output
 espyal graph inspect graph.db                          # repository and files
 espyal graph inspect graph.db <nodeId>                 # one node, its relationships and source
+espyal graph flow graph.db --from <nodeId>              # where a value goes (--to: where it comes from)
+espyal graph flow graph.db --from <a> --to <b> --format json   # paths between, with invocation contexts
 espyal graph export graph.db --format json             # or --format dot; -o <file>
 ```
 
@@ -36,6 +39,7 @@ MATCH (s:Node {type: 'Step'})-[:CALLS_ACTION]->(a:Node {type: 'ExternalReference
 RETURN s.file, s.line, a.name
 ```
 
+Databases record their schema version; one from an older Espyal is refused (regenerate it).
 Generation only reads files. It never executes workflows or scripts and never downloads actions.
 
 ## Development
@@ -44,7 +48,7 @@ Generation only reads files. It never executes workflows or scripts and never do
 npm test          # vitest; includes the ci-sast-pilot corpus when ../ci-sast-pilot exists (ESPYAL_PILOT overrides)
 npm run lint      # eslint + prettier --check
 npm run build     # tsc -> build/
-node scripts/corpus-bench.mjs ../ci-sast-pilot/benchmarks graphs [CASE-ID ... | --all]   # timings, sizes, DBs
+node scripts/corpus-bench.mjs ../ci-sast-pilot/benchmarks graphs [CASE-ID ... | --all]   # timings, sizes, flows, DBs
 ```
 
 ## Documentation

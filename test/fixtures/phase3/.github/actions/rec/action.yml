@@ -1,0 +1,14 @@
+name: rec
+inputs:
+  n:
+    required: true
+outputs:
+  out:
+    value: ${{ steps.self.outputs.out }}-${{ inputs.n }}
+runs:
+  using: composite
+  steps:
+    - id: self
+      uses: ./.github/actions/rec
+      with:
+        n: ${{ inputs.n }}+${{ env.DEPTH }}
