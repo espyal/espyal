@@ -1,0 +1,14 @@
+name: setup
+inputs:
+  name:
+    description: who
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        echo "hello ${{ inputs.name }}" >> "$GITHUB_STEP_SUMMARY"
+        "$GITHUB_ACTION_PATH/../../../scripts/build.sh" "$NAME"
+      env:
+        NAME: ${{ inputs.name }}
+    - run: echo "no shell"

@@ -29,8 +29,11 @@ describe("GitHub Actions expression frontend", () => {
         expect(scalar.type).toBe("Scalar");
         const [root] = h.out(x.id, "CONTAINS");
         expect(root).toMatchObject({ type: "IndexAccess", language: EXPR, layer: "ast", file: x.file });
-        // The YAML scalar's AST continues into the expression's.
-        expect(g.out(scalar.id, "SON").map((e) => [e.to, e.key, e.idx])).toEqual([[root.id, "expression", 0]]);
+        // The YAML scalar's AST continues into the expression's (and, for a run: script, into the shell's; Phase 4).
+        expect(g.out(scalar.id, "SON").map((e) => [e.to, e.key, e.idx])).toEqual([
+            [root.id, "expression", 0],
+            [h.out(h.into(x.id, "HAS_EXPRESSION")[0].id, "CONTAINS")[0].id, "script", -1],
+        ]);
         // Owned by the Script it is embedded in.
         expect(h.into(x.id, "HAS_EXPRESSION").map((n) => n.type)).toEqual(["Script"]);
         expect(h.code(root)).toBe("github.event.issue.title");

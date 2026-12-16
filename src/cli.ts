@@ -71,7 +71,9 @@ graph
 
 graph
     .command("stats <db>")
-    .description("Counts of files, nodes, relationships, references, expressions, bindings and diagnostics")
+    .description(
+        "Counts of files, nodes, relationships, references, expressions, bindings, shell scripts and diagnostics"
+    )
     .option("--json", "Print JSON")
     .action((db: string, opts: { json?: boolean }) =>
         withDb(db, async (d) => {
@@ -110,6 +112,10 @@ graph
                         .map(([x, n]) => `${x} ${n}`)
                         .join(", ")}`
                 );
+            const sh = s.shell;
+            console.log(
+                `\nshell: inline scripts ${sh.inline.parsed} parsed, ${sh.inline.unsupported} unsupported, ${sh.inline.ambiguous} ambiguous, ${sh.inline.parseErrors} with syntax errors; shell files ${sh.files.parsed} parsed, ${sh.files.unsupported} unsupported, ${sh.files.parseErrors} with syntax errors; ${sh.astNodes} bash AST nodes, ${sh.interpolations} interpolations`
+            );
             console.log("\ndiagnostics:");
             if (!s.diagnostics.length) console.log("  none");
             for (const x of s.diagnostics) row(x.count, `${x.language} ${x.code}`);

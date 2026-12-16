@@ -387,16 +387,31 @@ describe("interprocedural data flow", () => {
     });
 
     it("keeps conditions as control dependencies, not data flow into the controlled step", () => {
-        const ends = t.ends(enabled).map((id) => g.node(id).type);
-        expect([...new Set(ends)].sort()).toEqual(["Condition", "Script"]);
-        expect(t.ends(enabled).filter((id) => g.node(id).type === "Script")).toEqual([t.script(last).id]); // `inputs.enabled || 'no'`
+        // Ends: conditions, and only the one command that interpolates `inputs.enabled || 'no'` (its Script, or, since
+        // Phase 4, shell nodes inside that command's text).
+        const sc = t.script(last);
+        const ends = t.ends(enabled).map((id) => g.node(id));
+        expect(ends.some((n) => n.type === "Condition")).toBe(true);
+        for (const n of ends.filter((n) => n.type !== "Condition")) {
+            expect(n.id === sc.id || n.language === "bash", n.type).toBe(true);
+            expect([n.file, n.startOffset! >= sc.startOffset!, n.endOffset! <= sc.endOffset!]).toEqual([
+                sc.file,
+                true,
+                true,
+            ]);
+        }
         for (const e of g.edges.filter((e) => e.rel === "FLOWS_TO")) expect(g.node(e.from).type).not.toBe("Condition");
         expect(t.path(enabled, t.decl(job("build").id, "EnvVar", "RELEASE").id)).toBeNull();
     });
 
     it("never claims flow through opaque commands", () => {
-        for (const e of g.edges.filter((e) => e.rel === "FLOWS_TO"))
-            expect(["Script", "EnvironmentEntry", "Condition"]).not.toContain(g.node(e.from).type);
+        for (const e of g.edges.filter((e) => e.rel === "FLOWS_TO")) {
+            const [from, to] = [g.node(e.from), g.node(e.to)];
+            expect(["Script", "Condition"]).not.toContain(from.type);
+            // Phase 4: a process-environment entry flows only into the shell code of its own command.
+            if (from.type === "EnvironmentEntry" && from.language !== "bash")
+                expect([to.language, to.file]).toEqual(["bash", from.file]);
+        }
         const value = callOut(run, "value");
         expect(t.h.props(g.node(value))).toEqual({ provider: "command", opaque: true });
         expect(g.edges.filter((e) => e.rel === "FLOWS_TO" && e.to === value)).toEqual([]);
@@ -471,6 +486,12 @@ describe("data-flow graph integrity", () => {
         for (const x of types) expect(ALLOWED, x).toContain(x);
         for (const e of g.edges.filter((e) => e.rel === "READS")) {
             const p = JSON.parse(e.props!);
+            // Phase 4: shell reads (by a command or process, through a bash AST access node) beside expression reads.
+            if (g.node(e.from).language === "bash") {
+                expect(["ShellCommand", "ShellProcess"]).toContain(g.node(e.from).type);
+                expect(g.node(p.access)).toMatchObject({ layer: "ast", language: "bash" });
+                continue;
+            }
             expect(g.node(e.from).type).toBe("Expression");
             expect(g.out(p.access, "REFERS_TO").length).toBeGreaterThan(0);
         }
@@ -637,7 +658,7 @@ describe("data-flow storage and CLI", () => {
         await conn.close();
         await raw.close();
         await expect(GraphDb.open(old)).rejects.toThrow(
-            /schema version 1 or 2 \(not recorded\); this espyal reads version 3/
+            new RegExp(`schema version 1 or 2 \\(not recorded\\); this espyal reads version ${SCHEMA_VERSION}\\.`)
         );
     });
 

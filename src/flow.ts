@@ -65,7 +65,7 @@ export class FlowGraph {
     private readonly owner = new Map<string, string>(); // Expression -> owner (HAS_EXPRESSION)
     private readonly holders = new Set<string>(); // nodes with expressions in their value (HAS_EXPRESSION sources)
     private readonly declaredBy = new Map<string, string>(); // declaration -> its declaring element (DECLARES)
-    private readonly callee = new Map<string, string>(); // invocation site -> CALLS_ACTION / CALLS_WORKFLOW target
+    private readonly callee = new Map<string, string[]>(); // invocation site -> CALLS_ACTION / _WORKFLOW / _SCRIPT targets
     private readonly bound = new Map<string, string[]>(); // Argument -> BINDS_INPUT targets
 
     constructor(
@@ -73,11 +73,12 @@ export class FlowGraph {
         flows: FlowEdge[],
         refersTo: { from: string; to: string; props: Record<string, unknown> }[],
         hasExpression: { from: string; to: string }[],
-        links: { rel: string; from: string; to: string }[] = [] // DECLARES, CALLS_ACTION, CALLS_WORKFLOW, BINDS_INPUT
+        links: { rel: string; from: string; to: string }[] = [] // DECLARES, CALLS_*, BINDS_INPUT
     ) {
         for (const n of nodes) this.nodes.set(n.id, n);
-        // Sorted adjacency: the same graph always gives the same paths.
-        const sorted = [...flows].sort((a, b) => cmp(sig(a), sig(b)));
+        // Sorted adjacency: the same graph always gives the same paths (one key per edge, not per comparison).
+        const keyed = flows.map((e) => ({ e, k: sig(e) }));
+        const sorted = keyed.sort((a, b) => cmp(a.k, b.k)).map((x) => x.e);
         for (const e of sorted) {
             push(this.out, e.from, e);
             push(this.in, e.to, e);
@@ -93,7 +94,7 @@ export class FlowGraph {
         for (const l of links)
             if (l.rel === "DECLARES") this.declaredBy.set(l.to, l.from);
             else if (l.rel === "BINDS_INPUT") push(this.bound, l.from, l.to);
-            else this.callee.set(l.from, l.to);
+            else push(this.callee, l.from, l.to);
     }
 
     static fromGraph(g: Graph): FlowGraph {
@@ -222,6 +223,8 @@ export class FlowGraph {
                 if (seen.has(nk)) continue;
                 const edge: PathEdge = { from: e.from, to: e.to, key: e.key, ...e.props };
                 if (unknownCaller) edge.unknownCaller = true;
+                // Into or out of a repository script: assumed to be in the runner's workspace as in the snapshot.
+                if (call && this.targets(site).some((t) => t.type === "File")) edge.workspace = "assumed-checkout";
                 seen.set(nk, { node: next, stack, depth: st.depth + 1, prev: k, edge });
                 queue.push(nk);
             }
@@ -274,6 +277,15 @@ export class FlowGraph {
         };
     }
 
+    private targets(site: string | undefined): FlowNode[] {
+        return (this.callee.get(site ?? "") ?? []).map((t) => this.nodes.get(t)!);
+    }
+    /** The target of an invocation: a resolved one when there is one, else the last (an unresolved reference). */
+    private target(site: string | undefined): FlowNode | undefined {
+        const ts = this.targets(site);
+        return ts.find((t) => t.type !== "UnresolvedReference") ?? ts.at(-1);
+    }
+
     private pathNode(id: string, context: string[]): PathNode {
         const n = this.nodes.get(id)!;
         const r = this.refs.get(id);
@@ -289,8 +301,21 @@ export class FlowGraph {
             const outs = this.out.get(id)?.length ?? 0;
             if (n.type === "Script")
                 return { kind: "command-text", detail: "interpolated into an opaque command (no script frontend yet)" };
+            if (n.type === "Interpolation")
+                return {
+                    kind: "command-text",
+                    detail: `spliced into shell text (${String(p.quoting)}, ${String(p.context)}) before the shell parses it`,
+                };
             if (n.type === "EnvironmentEntry")
-                return { kind: "process-environment", detail: `${n.name} in the environment of an opaque command` };
+                return p.ineffective
+                    ? {
+                          kind: "ineffective-env",
+                          detail: `${n.name}: a runner default variable, which env: cannot override (the runner's value applies)`,
+                      }
+                    : {
+                          kind: "process-environment",
+                          detail: `${n.name} in the environment of the command (not read by its analysed top-level shell code)`,
+                      };
             if (n.type === "Condition")
                 return { kind: "condition", detail: "decides whether its element runs (HAS_CONDITION); not a value" };
             if (n.type === "ExternalReference")
@@ -307,9 +332,10 @@ export class FlowGraph {
                 };
             }
             if (outs) return { kind: "context", detail: "continues only in another invocation context" };
+            if (n.language === "bash") return this.shell(n, true);
             if (n.type === "Argument") {
                 const site = this.declaredBy.get(id);
-                const target = this.nodes.get(this.callee.get(site ?? "") ?? "");
+                const target = this.target(site);
                 const binds = (this.bound.get(id) ?? []).map((t) => this.nodes.get(t)!);
                 const missing =
                     target?.type === "UnresolvedReference"
@@ -358,6 +384,7 @@ export class FlowGraph {
                       };
             return { kind: "aggregate", detail: `the whole ${String(r.context)} context (members not followed)` };
         }
+        if (n.language === "bash" && n.type !== "Interpolation") return this.shell(n, false);
         switch (n.type) {
             case "Script":
                 return { kind: "constant", detail: "command text without expressions" };
@@ -365,6 +392,8 @@ export class FlowGraph {
                 return { kind: "constant", detail: `literal ${n.value ?? "null"}` };
             case "FunctionCall":
                 return { kind: "platform", detail: `${n.name}() (job status)` };
+            case "RunnerVariable":
+                return { kind: "platform", detail: `${n.name} (default environment variable set by the runner)` };
             case "ContextProperty":
             case "Context":
                 return { kind: "platform", detail: `${n.name} (provided by ${String(p.provider)})` };
@@ -413,6 +442,126 @@ export class FlowGraph {
             };
         return { kind: "origin", detail: `no incoming flow into this ${n.type}` };
     }
+
+    /** Bash nodes: where a value stops (forward) or comes from (backward). */
+    private shell(n: FlowNode, forward: boolean): Boundary {
+        const p = n.props;
+        const owner = this.nodes.get(this.declaredBy.get(n.id) ?? "");
+        if (forward) {
+            switch (n.type) {
+                case "ShellCommand":
+                    return this.commandEnd(n, "argument or environment of");
+                case "FileWrite":
+                    return p.target
+                        ? {
+                              kind: "runner-file",
+                              detail: `written to the ${this.nodes.get(p.target as string)?.name} file`,
+                          }
+                        : { kind: "file-write", detail: `written to file ${String(p.path ?? "(computed path)")}` };
+                case "StandardStream":
+                    if (owner?.type === "ShellProcess")
+                        return { kind: "log", detail: `${String(p.stream)} of the script (the job log)` };
+                    if (owner?.type === "ShellFunction")
+                        return { kind: "uncalled", detail: `${String(p.stream)} of ${owner.name}(), bound by no call` };
+                    if (owner?.type === "ShellCommand" && p.stream === "stdin")
+                        return ["read", "mapfile", "readarray"].includes(owner.name ?? "")
+                            ? { kind: "unread-variable", detail: `input of ${owner.name}: its variables are not read` }
+                            : this.commandEnd(owner, "standard input of");
+                    return { kind: "discarded", detail: `${String(p.stream)} not consumed (/dev/null or closed)` };
+                case "TestClause":
+                case "ArithmCmd":
+                case "CaseClause":
+                case "CStyleLoop":
+                    return { kind: "condition", detail: `decides control flow (${n.type}); not a value` };
+            }
+            // Definitions (an assignment, a loop variable, `${X:=}`, an arithmetic assignment, a call's output).
+            if (["Assign", "WordIter", "ParamExp", "BinaryArithm", "UnaryArithm", "CallOutput"].includes(n.type))
+                return {
+                    kind: "unread-variable",
+                    detail: `${n.name ?? "a variable"} is not read by later shell code of this process (exported variables reach child processes)`,
+                };
+            return { kind: "unmodelled", detail: `no modelled consumer of this ${n.type}` };
+        }
+        switch (n.type) {
+            case "ShellParameter":
+                if (p.index === "?") return { kind: "status", detail: "$? (exit status of the last command)" };
+                if (["$", "!", "-"].includes(p.index as string))
+                    return { kind: "platform", detail: `${n.name} (set by the shell)` };
+                return {
+                    kind: "caller",
+                    detail: `${n.name} from the invoker of ${owner?.name ?? "the script"}, not bound`,
+                };
+            case "FileRead":
+                return { kind: "file-content", detail: `content of file ${String(p.path ?? "(computed path)")}` };
+            case "StandardStream":
+                return owner?.type === "ShellCommand" && p.stream === "stdout"
+                    ? {
+                          kind: "command-output",
+                          detail: `output of ${owner.name ?? "a dynamic command"} (${String(owner.props.kind)})`,
+                      }
+                    : {
+                          kind: "stdin",
+                          detail: `${String(p.stream)} of ${owner?.type ?? "a process"} with no modelled input`,
+                      };
+            case "ImplicitInput":
+                return {
+                    kind: "caller",
+                    detail: `${n.name} from the caller of ${owner?.type === "ShellProcess" ? "the sourced file" : (owner?.name ?? "the function")}, not bound in this context`,
+                };
+            case "EnvironmentEntry":
+                return {
+                    kind: "caller",
+                    detail: `${n.name}: inherited environment of a process started outside the modelled graph`,
+                };
+            case "CallOutput":
+                return { kind: "unbound", detail: `${n.name}: no assignment bound` };
+        }
+        if (n.name && (n.type === "ParamExp" || n.type === "Word"))
+            return {
+                kind: "unknown-variable",
+                detail: /\.ya?ml$/i.test(n.file ?? "")
+                    ? `${n.name}: not declared in YAML env, not a runner variable; may be set through GITHUB_ENV by an earlier step (Phase 5) or unset`
+                    : `${n.name}: no definition in the script; its environment comes from where it is executed (not bound)`,
+            };
+        return { kind: "constant", detail: "literal shell text" };
+    }
+
+    /** Where a value given to a shell command ends, by the command's kind and the file it runs (CALLS_SCRIPT). */
+    private commandEnd(c: FlowNode, what: string): Boundary {
+        const p = c.props;
+        const name = c.name ?? "a dynamic command";
+        const target = this.target(c.id);
+        if (p.evaluates) return { kind: "eval", detail: `${what} ${name}: evaluated as shell code` };
+        const unresolved = target?.type === "UnresolvedReference" ? String(target.props.reason) : null;
+        if (unresolved !== null && p.kind !== "interpreter")
+            return { kind: "unresolved-script", detail: `${what} ${name}: ${unresolved}` };
+        switch (p.kind) {
+            case "external":
+                return { kind: "external-command", detail: `${what} ${name} (an external program, not analysed)` };
+            case "interpreter":
+                return {
+                    kind: "unsupported-language",
+                    detail: `${what} ${name}: ${String(p.language)} code ${target ? (unresolved === null ? `in repository file ${target.name}` : `in ${String(p.path)} (${unresolved})`) : "(inline or from stdin)"} is not analysed`,
+                };
+            case "dynamic":
+                return { kind: "dynamic-command", detail: `${what} a command whose name is computed at run time` };
+            case "script":
+            case "source":
+                if (target && !target.props.dialect)
+                    return {
+                        kind: "unsupported-dialect",
+                        detail: `${what} ${name}: ${target.name} is ${String(target.props.shell)}, not bash or POSIX sh`,
+                    };
+                if (target?.props.parseError)
+                    return { kind: "unparsed-script", detail: `${what} ${name}: ${target.name} has a syntax error` };
+                return {
+                    kind: "unread-argument",
+                    detail: `${what} ${name}: not read by ${String(target?.name ?? p.path)}`,
+                };
+        }
+        if (["test", "["].includes(name)) return { kind: "condition", detail: `${what} ${name}: a test, not a value` };
+        return { kind: "builtin", detail: `${what} the shell builtin ${name} (no modelled effect on values)` };
+    }
 }
 
 function push<T>(m: Map<string, T[]>, k: string, x: T) {
@@ -420,6 +569,6 @@ function push<T>(m: Map<string, T[]>, k: string, x: T) {
     if (a) a.push(x);
     else m.set(k, [x]);
 }
-const LINKS = ["DECLARES", "CALLS_ACTION", "CALLS_WORKFLOW", "BINDS_INPUT"];
+const LINKS = ["DECLARES", "CALLS_ACTION", "CALLS_WORKFLOW", "CALLS_SCRIPT", "BINDS_INPUT"];
 const sig = (e: FlowEdge) => `${e.from}\0${e.to}\0${JSON.stringify(e.props)}`;
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);

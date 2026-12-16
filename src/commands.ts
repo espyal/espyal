@@ -76,6 +76,34 @@ export async function stats(db: GraphDb, dbPath: string) {
         byVia: tally("via"),
         byCrosses: tally("crosses"),
     };
+    // Shell: inline scripts by effective-shell support, shell files, and what was parsed (an owner CONTAINS a bash root).
+    const owners = await db.query(
+        `MATCH (n:${NODE}) WHERE (n.type = 'Script' AND n.layer = 'semantic') OR (n.type = 'File' AND n.layer = 'repository' AND n.language = 'bash') RETURN n.id AS id, n.type AS t, n.props AS p`
+    );
+    const parsed = new Set(
+        (
+            await db.query(
+                `MATCH (o:${NODE})-[:CONTAINS]->(:${NODE} {layer: 'ast', language: 'bash', type: 'File'}) RETURN o.id AS id`
+            )
+        ).map((r) => r.id)
+    );
+    const ownerStats = (t: string) => {
+        const rows = owners.filter((r) => r.t === t).map((r) => ({ id: r.id, p: JSON.parse((r.p as string) ?? "{}") }));
+        return {
+            parsed: rows.filter((r) => parsed.has(r.id)).length,
+            parseErrors: rows.filter((r) => r.p.parseError !== undefined).length,
+            unsupported: rows.filter((r) =>
+                t === "Script" ? r.p.support === "unsupported" : r.p.dialect === undefined
+            ).length,
+            ambiguous: rows.filter((r) => r.p.support === "ambiguous").length,
+        };
+    };
+    const shell = {
+        inline: ownerStats("Script"),
+        files: ownerStats("File"),
+        astNodes: await count(`MATCH (n:${NODE} {layer: 'ast', language: 'bash'}) RETURN count(n) AS n`),
+        interpolations: await count(`MATCH (n:${NODE} {type: 'Interpolation'}) RETURN count(n) AS n`),
+    };
     return {
         files: await count(`MATCH (n:${NODE} {layer: 'repository', type: 'File'}) RETURN count(n) AS n`),
         documents: await count(`MATCH (n:${NODE} {language: 'yaml', type: 'Document'}) RETURN count(n) AS n`),
@@ -89,6 +117,7 @@ export async function stats(db: GraphDb, dbPath: string) {
         references,
         expressions,
         flows,
+        shell,
         diagnostics: (
             await db.query(
                 `MATCH (n:${NODE} {layer: 'diagnostic'}) RETURN n.language AS language, n.name AS code, count(*) AS n ORDER BY language, code`

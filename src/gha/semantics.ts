@@ -8,6 +8,8 @@ import { posix } from "node:path";
 import { locator, type Graph, type Loc } from "../graph.js";
 import { nodeId, type EdgeRow, type NodeRow } from "../schema.js";
 import { YamlView } from "../yaml/view.js";
+import { isFixedRunnerVariable, shellAnalysis, type ShellAnalysis, type ShellRoot } from "../bash/semantics.js";
+import { ingestShell, LANGUAGE as BASH, mask, placement, shellDiagnostic, type Dialect } from "../bash/frontend.js";
 import {
     align,
     EXPR_LANGUAGE,
@@ -110,7 +112,13 @@ const VALUE_TYPES = new Set([
     "ImplicitInput",
 ]);
 
-export function githubActions(g: Graph, files: GhaFile[]) {
+/** Builds the GitHub Actions semantics of `files` into `g`; returns the shell analyses of the inline scripts, then of
+ * the parsed shell files `shell.roots` (analysed together: scripts run and source them). */
+export function githubActions(
+    g: Graph,
+    files: GhaFile[],
+    shell: { roots: ShellRoot[]; paths: Iterable<string> } = { roots: [], paths: [] }
+): ShellAnalysis[] {
     const isValueSource = (id: string) => {
         const n = g.node(id);
         return (
@@ -184,6 +192,9 @@ export function githubActions(g: Graph, files: GhaFile[]) {
     // Implicit inputs: values a definition receives from its caller without a declared input (a composite action's
     // caller environment and matrix; a reusable workflow's inherited secrets). def id \0 context \0 name -> node.
     const implicits = new Map<string, { def: Definition; context: string; name: string; id: string }>();
+    const scripts: StepInfo[] = []; // run steps in creation order, for pass 4b
+    const shellRoots: ShellRoot[] = []; // pass 4b's ASTs, for shell analysis
+    const composite = new Map<string, { def: Definition; env: Env }>(); // composite action Script -> action, step env
 
     // 1. One Workflow / Action node per file, so references between files resolve whatever the file order.
     for (const f of files) {
@@ -243,10 +254,22 @@ export function githubActions(g: Graph, files: GhaFile[]) {
     for (const d of defs) if (d.kind === "action") actionBody(d);
     // 4. Expressions, and what their references resolve to.
     for (const d of defs) expressions(d);
+    // 4b. Inline shell scripts: parsed, with their `${{ }}` expressions as interpolations into the command text.
+    shellScripts();
+    // 4c. Their shell semantics; a composite action's script reads, for each name it does not define, the calling step's
+    // environment: an implicit input, created before pass 5 binds implicit inputs at every call site.
+    const analyses = shellAnalysis(g, [...shellRoots, ...shell.roots], shell.paths);
+    for (const a of analyses) {
+        const c = composite.get(a.owner);
+        if (c)
+            for (const r of a.free)
+                if (!isFixedRunnerVariable(r.name) && !Object.hasOwn(c.env, r.name)) implicit(c.def, "env", r.name);
+    }
     // 5. Implicit inputs (caller environment, matrix, inherited secrets) bound at each local invocation site.
     implicitBindings();
     // 6. Invocation cycles (a definition that reaches itself through local uses).
     cycles();
+    return analyses;
 
     function workflowInterface(wf: Workflow) {
         // Triggers: `on: push`, `on: [push, pull_request]` or `on: { push: {...}, ... }`.
@@ -370,7 +393,8 @@ export function githubActions(g: Graph, files: GhaFile[]) {
                 [
                     [j.value, "job"],
                     [root, "workflow"],
-                ]
+                ],
+                runnerOsOf(v, v.get(j.value, "runs-on")?.value ?? null)
             );
         }
     }
@@ -391,7 +415,8 @@ export function githubActions(g: Graph, files: GhaFile[]) {
         def: Definition,
         job: JobInfo | undefined,
         base: Path,
-        runDefaults: [string | null, string][] = []
+        runDefaults: [string | null, string][] = [],
+        os: RunnerOs = "unix"
     ): StepInfo[] {
         let prev: string | null = null;
         return v.items(seq).map((s, i) => {
@@ -444,11 +469,20 @@ export function githubActions(g: Graph, files: GhaFile[]) {
                 const [shell, shellFrom] = setting("shell");
                 const [workingDirectory, workingDirectoryFrom] = setting("working-directory");
                 const script = sem("Script", run.value, step, {
-                    props: { shell, shellFrom, workingDirectory, workingDirectoryFrom, opaque: true },
+                    props: {
+                        shell,
+                        shellFrom,
+                        ...effectiveShell(shell ?? null, def.kind === "action", os),
+                        workingDirectory,
+                        workingDirectoryFrom,
+                        opaque: true,
+                    },
                 });
                 g.addEdge("EXECUTES", step, script);
                 reg(def.doc, [...path, "run"], script);
                 info.script = { id: script, scalar: run.value };
+                scripts.push(info);
+                if (def.kind === "action") composite.set(script, { def, env: info.env });
             }
             return info;
         });
@@ -830,6 +864,89 @@ export function githubActions(g: Graph, files: GhaFile[]) {
         });
         if (!complete)
             diagnose(LANGUAGE, file, "", locOf(g.node(def.doc)), "EXPANSION_LIMIT", "Too many YAML nodes to analyse");
+    }
+
+    // 4b. Parse each inline script whose effective shell is bash or POSIX sh, under its `run:` scalar, with every
+    // `${{ }}` masked by a same-length placeholder; each placeholder becomes an Interpolation the expression flows into.
+    function shellScripts() {
+        for (const s of scripts) {
+            const { id, scalar } = s.script!;
+            const p = g.props(id);
+            const n = g.node(scalar);
+            const file = n.file!;
+            if (p.support !== "bash" && p.support !== "posix") {
+                shellDiagnostic(
+                    g,
+                    file,
+                    id,
+                    locOf(n),
+                    "SHELL_UNSUPPORTED",
+                    `Script not parsed: ${p.shellReason}`,
+                    "info"
+                );
+                continue;
+            }
+            if (n.value === null) continue;
+            const value = n.value;
+            const raw = texts.get(file)!.slice(n.startOffset!, n.endOffset!);
+            const m = align(value, raw);
+            const loc = locs.get(file)!;
+            const map = (a: number, b: number) => {
+                const r = mapSpan(value, raw, m, a, b);
+                return r
+                    ? { loc: loc(n.startOffset! + r.start, n.startOffset! + r.end), precision: r.precision }
+                    : { loc: locOf(n), precision: "scalar" as Precision };
+            };
+            // As in expressions(): an unclosed `${{` runs to the end of the value.
+            const spans = scan(value).map((f) => ({ start: f.start, end: f.end < 0 ? value.length : f.end }));
+            const r = ingestShell(g, {
+                file,
+                text: mask(value, spans),
+                dialect: p.support as Dialect,
+                rootKey: id,
+                owner: id,
+                parent: { id: scalar, key: "script", idx: -1 },
+                map,
+            });
+            if (!r.root) continue;
+            shellRoots.push({ owner: id, file, result: r });
+            const exprs = new Map(g.out(id, "HAS_EXPRESSION").map((e) => [e.idx, e.to]));
+            spans.forEach((sp, i) => {
+                const expr = exprs.get(i);
+                const at = expr && placement(r.nodes, sp.start, sp.end);
+                if (!at) return;
+                const ph = map(sp.start, sp.end);
+                const ip = g.addNode({
+                    id: nodeId("Interpolation", BASH, at.node.id, expr),
+                    layer: "semantic",
+                    language: BASH,
+                    type: "Interpolation",
+                    file,
+                    loc: locOf(g.node(at.node.id)),
+                    props: {
+                        expression: expr,
+                        quoting: at.quoting,
+                        context: at.context,
+                        breakout: at.breakout,
+                        // The placeholder's own location (the `${{ }}` text), within the node it is derived from.
+                        placeholder: ph.precision === "scalar" ? undefined : [ph.loc.startOffset, ph.loc.endOffset],
+                        placeholderPrecision: ph.precision === "exact" ? undefined : ph.precision,
+                        precision: g.props(at.node.id).precision,
+                    },
+                });
+                g.addEdge("DERIVED_FROM", ip, at.node.id);
+                // As in dataflow(): a failed expression is not evaluated, so nothing flows.
+                if (g.props(expr).error === undefined)
+                    g.addEdge("FLOWS_TO", expr, ip, {
+                        props: {
+                            kind: "interpolate",
+                            certainty: "definite",
+                            via: "INTERPOLATES",
+                            channel: "command-text",
+                        },
+                    });
+            });
+        }
     }
 
     function scopeOf(doc: string, path: Path): Scope {
@@ -1278,6 +1395,44 @@ export function githubActions(g: Graph, files: GhaFile[]) {
             );
         }
     }
+}
+
+type RunnerOs = "unix" | "windows" | "expression";
+
+/** The OS of a job's runner from its `runs-on` labels (scalar, sequence or `{group, labels}`). A self-hosted Windows
+ * runner without "windows" in any label is taken for Linux/macOS. */
+function runnerOsOf(v: YamlView, node: string | null): RunnerOs {
+    const labels = v.isMap(node) ? [v.get(node, "group")?.value ?? null, v.get(node, "labels")?.value ?? null] : [node];
+    const all = labels.flatMap((l) => (v.isSeq(l) ? v.items(l) : [l])).map((l) => v.str(l) ?? "");
+    return all.some((l) => l.includes("${{")) ? "expression" : all.some((l) => /windows/i.test(l)) ? "windows" : "unix";
+}
+
+/** The shell GitHub runs a `run:` script with (docs: jobs.<job_id>.steps[*].shell; composite actions require it). */
+function effectiveShell(
+    shell: string | null,
+    composite: boolean,
+    os: RunnerOs
+): { dialect: Dialect | null; support: Dialect | "unsupported" | "ambiguous"; shellReason: string } {
+    const no = (support: "unsupported" | "ambiguous", shellReason: string) => ({ dialect: null, support, shellReason });
+    const yes = (dialect: Dialect, shellReason: string) => ({ dialect, support: dialect, shellReason });
+    if (shell === null) {
+        if (composite) return no("unsupported", "shell is required for run steps in composite actions");
+        if (os === "expression")
+            return no("ambiguous", "runs-on is an expression: the default shell depends on the OS");
+        if (os === "windows") return no("unsupported", "default shell on Windows runners is pwsh");
+        return yes("bash", "default shell on Linux/macOS: bash -e {0} (sh -e {0} when bash is not installed)");
+    }
+    if (shell.includes("${{")) return no("ambiguous", "shell is an expression");
+    const s = shell.trim();
+    if (s === "bash") return yes("bash", "bash --noprofile --norc -eo pipefail {0}");
+    if (s === "sh") return yes("posix", "sh -e {0}");
+    if (!s.includes("{0}")) return no("unsupported", `${s} is not a supported shell`);
+    // A custom command template: classified by its program (after `env`).
+    const words = s.split(/\s+/);
+    const prog = posix.basename(words[0] === "env" || words[0].endsWith("/env") ? (words[1] ?? "") : words[0]);
+    if (prog === "bash") return yes("bash", `custom shell ${s}`);
+    if (prog === "sh" || prog === "dash") return yes("posix", `custom shell ${s}`);
+    return no("unsupported", `custom shell ${s} runs ${prog || "an unknown program"}`);
 }
 
 function push<T>(m: Map<string, T[]>, k: string, x: T) {

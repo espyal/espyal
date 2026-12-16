@@ -81,6 +81,22 @@ const traversal = {
     sinks: {},
     endKinds: {},
 };
+// Shell: inline scripts and shell files, parsed (CONTAINS a bash root) or not and why; bash AST nodes; interpolations.
+const shell = {
+    inline: { parsed: 0, unsupported: 0, ambiguous: 0, parseErrors: 0 },
+    files: { parsed: 0, unsupported: 0, parseErrors: 0 },
+    astNodes: 0,
+    interpolations: 0,
+    semanticNodes: {},
+    commandKinds: {},
+    scriptCalls: { execute: 0, source: 0, interpreter: 0, unresolved: {} },
+    runnerFileWrites: {},
+    edges: { READS: 0, WRITES: 0, FLOWS_TO: 0 }, // bash-sourced
+    crossLanguageFlows: {}, // FLOWS_TO between languages, by "from -> to"
+    crossFileShellFlows: 0, // FLOWS_TO between bash nodes of different files
+    yamlOriginsIntoShellFiles: 0, // YAML Input / EnvVar / ContextProperty origins whose forward trace reaches a shell file
+    yamlOrigins: 0,
+};
 const tally = (m, k) => (m[k ?? "-"] = (m[k ?? "-"] ?? 0) + 1);
 let maxMs = 0;
 for (const [, , , d] of dirs) {
@@ -104,6 +120,28 @@ for (const [, , , d] of dirs) {
             precision[p] = (precision[p] ?? 0) + 1;
         }
         if (n.type === "Script") boundaries.opaqueScripts++;
+        const sh =
+            n.type === "Script" ? shell.inline : n.layer === "repository" && n.language === "bash" ? shell.files : null;
+        if (sh) {
+            const p = JSON.parse(n.props ?? "{}");
+            if (
+                graph
+                    .out(n.id, "CONTAINS")
+                    .some((e) => graph.node(e.to).language === "bash" && graph.node(e.to).layer === "ast")
+            )
+                sh.parsed++;
+            if (p.parseError !== undefined) sh.parseErrors++;
+            if (n.type === "Script" ? p.support === "unsupported" : p.dialect === undefined) sh.unsupported++;
+            if (p.support === "ambiguous") sh.ambiguous++;
+        }
+        if (n.layer === "ast" && n.language === "bash") shell.astNodes++;
+        if (n.layer === "semantic" && n.language === "bash") tally(shell.semanticNodes, n.type);
+        if (n.type === "ShellCommand") tally(shell.commandKinds, JSON.parse(n.props).kind);
+        if (n.type === "FileWrite") {
+            const t = JSON.parse(n.props).target;
+            if (t) tally(shell.runnerFileWrites, graph.node(t).name);
+        }
+        if (n.type === "Interpolation") shell.interpolations++;
         if (n.type === "ExternalReference") {
             const k = JSON.parse(n.props).kind;
             if (k === "input") boundaries.externalInputIdentities++;
@@ -145,6 +183,33 @@ for (const [, , , d] of dirs) {
             else bindings.localInputs++;
             if (!ext) sites.local.add(p.site);
         }
+    }
+    // Phase 4: bash edges, script calls, cross-language and cross-file flows, YAML origins reaching shell files.
+    for (const e of graph.edges) {
+        const [a, b] = [graph.node(e.from), graph.node(e.to)];
+        if (e.rel in shell.edges && a.language === "bash") shell.edges[e.rel]++;
+        if (e.rel === "CALLS_SCRIPT") {
+            if (b.type === "UnresolvedReference") tally(shell.scriptCalls.unresolved, JSON.parse(b.props).reason);
+            else shell.scriptCalls[JSON.parse(e.props).mode]++;
+        }
+        if (e.rel !== "FLOWS_TO") continue;
+        if (a.language !== b.language && (a.language === "bash" || b.language === "bash"))
+            tally(shell.crossLanguageFlows, `${a.language} -> ${b.language}`);
+        if (a.language === "bash" && b.language === "bash" && a.file && b.file && a.file !== b.file)
+            shell.crossFileShellFlows++;
+    }
+    const shellFiles = new Set(
+        [...graph.nodes.values()].filter((n) => n.layer === "repository" && n.language === "bash").map((n) => n.file)
+    );
+    const fg = FlowGraph.fromGraph(graph);
+    for (const n of graph.nodes.values()) {
+        if (n.language !== "github-actions" || !["Input", "EnvVar", "ContextProperty"].includes(n.type)) continue;
+        shell.yamlOrigins++;
+        if (
+            shellFiles.size &&
+            fg.trace({ from: [n.id] }).paths.some((p) => p.nodes.some((x) => shellFiles.has(x.file)))
+        )
+            shell.yamlOriginsIntoShellFiles++;
     }
     const implicitBound = new Set();
     for (const e of graph.edges) {
@@ -214,6 +279,7 @@ console.log(
             boundaries,
             flows,
             flowNodes,
+            shell,
             traversal: { ...traversal, ms: Math.round(traversal.ms), maxMs: Math.round(traversal.maxMs * 10) / 10 },
         },
         null,

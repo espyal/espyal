@@ -8,7 +8,10 @@ permissions, conditions, and action, reusable workflow and command invocations);
 expression, parsed with GitHub's own expression parser; what each expression reference resolves to under GitHub's
 context-availability rules; per-invocation bindings of local action and reusable workflow inputs and outputs; and
 data flow (`READS`, `WRITES`, `FLOWS_TO`) through expressions, environments and invocations, with a context-sensitive
-traversal that matches every return to its call. Commands stay opaque. It does not detect vulnerabilities yet.
+traversal that matches every return to its call. Inline `run:` scripts and repository shell files are parsed with
+sh-syntax (mvdan/sh) into native Bash ASTs with shell semantics, reaching definitions and data flow, bound to the YAML
+environment, `${{ }}` interpolations and the scripts they run (`bash x.sh`, `./x.sh`, `source`). It does not detect
+vulnerabilities yet.
 
 ## Install
 
@@ -40,7 +43,8 @@ RETURN s.file, s.line, a.name
 ```
 
 Databases record their schema version; one from an older Espyal is refused (regenerate it).
-Generation only reads files. It never executes workflows or scripts and never downloads actions.
+Generation only reads files. It never executes workflows or scripts (shell code is parsed, never run) and never
+downloads actions.
 
 ## Development
 
@@ -53,7 +57,7 @@ node scripts/corpus-bench.mjs ../ci-sast-pilot/benchmarks graphs [CASE-ID ... | 
 
 ## Documentation
 
-Architecture, graph schema, relationship semantics, CLI reference, the TaintWire comparison and the roadmap are in the
+Architecture, graph schema, relationship semantics, the Bash frontend, CLI reference, the TaintWire comparison and the roadmap are in the
 separate [espyal-docs](../espyal-docs) repository.
 
 ## License

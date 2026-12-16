@@ -21,6 +21,7 @@ export type FlowKind =
     | "interpolate" // embedded in text with other parts (a scalar's literal text, a command)
     | "predicate" // the result is a boolean computed from it
     | "selector" // chooses which value is read, without being part of it (dynamic index, hashFiles pattern)
+    | "size" // the result is the length or count of it (shell `${#X}`)
     | "unknown"; // no transfer model
 
 type Role = { kind: FlowKind; certainty?: "possible" };

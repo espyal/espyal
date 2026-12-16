@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Extensionless release script, found by its shebang.
+version="${1:?version required}"
+cat <<NOTES > release-notes.txt
+Release $version
+$(git log -1 --format=%s)
+NOTES

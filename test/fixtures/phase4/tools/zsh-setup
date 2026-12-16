@@ -1,0 +1,2 @@
+#!/bin/zsh
+print -P "%F{green}ok%f"

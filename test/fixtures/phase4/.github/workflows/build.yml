@@ -1,0 +1,35 @@
+name: build
+on:
+  workflow_dispatch:
+    inputs:
+      x:
+        description: free text
+      version:
+        default: "1.0"
+env:
+  VAR: static
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - id: run
+        run: bash scripts/build.sh "${{ inputs.x }}" "$VAR"
+      - name: helpers
+        run: |
+          source scripts/lib/helpers.sh
+          greet "${{ inputs.version }}"
+          ./scripts/release "$VAR"
+      - name: export
+        run: |
+          cat <<EOF >> "$GITHUB_ENV"
+          VERSION=${{ inputs.version }}
+          EOF
+      - uses: ./.github/actions/setup
+        with:
+          name: ${{ inputs.x }}
+  windows:
+    runs-on: [self-hosted, Windows]
+    steps:
+      - run: echo ${{ inputs.x }}
+      - shell: bash
+        run: echo "${{ inputs.x }}"

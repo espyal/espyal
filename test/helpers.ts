@@ -35,6 +35,18 @@ export function helpers(g: Graph, sources: { path: string; text: string }[]) {
     return { all, one, out, into, code, props };
 }
 
+const SHELL_PARTS = [
+    "Lit",
+    "SglQuoted",
+    "DblQuoted",
+    "ParamExp",
+    "CmdSubst",
+    "ProcSubst",
+    "ArithmExp",
+    "ExtGlob",
+    "BraceExp",
+];
+const SHELL_ARITH = ["BinaryArithm", "UnaryArithm", "ParenArithm"];
 /** Every (from layer:type -> to layer:type) a FLOWS_TO edge may connect. */
 export const ALLOWED = [
     // expression AST and expression results
@@ -47,6 +59,7 @@ export const ALLOWED = [
     ...["EnvVar", "Output", "Argument", "DefaultValue", "MatrixVariable", "Condition", "Script"].map(
         (x) => `semantic:Expression -> semantic:${x}`
     ),
+    "semantic:Expression -> semantic:Interpolation",
     // declarations into references
     ...["EnvVar", "Input", "Output", "CallOutput", "MatrixVariable", "ImplicitInput"].flatMap((x) =>
         ["ContextAccess", "IndexAccess"].map((r) => `semantic:${x} -> ast:${r}`)
@@ -68,4 +81,38 @@ export const ALLOWED = [
     // process environment
     "semantic:EnvVar -> semantic:EnvironmentEntry",
     "semantic:ImplicitInput -> semantic:EnvironmentEntry",
+    // shell: word parts into words, operands into operations, values into their consumers
+    ...SHELL_PARTS.flatMap((a) => ["Word", "DblQuoted"].map((b) => `ast:${a} -> ast:${b}`)),
+    ...["Word", ...SHELL_ARITH].flatMap((a) =>
+        [...SHELL_ARITH, "ArithmExp", "ArithmCmd", "CStyleLoop"].map((b) => `ast:${a} -> ast:${b}`)
+    ),
+    ...["Assign", "ArrayElem", "ParamExp", "WordIter", "TestClause", "CaseClause"].map((b) => `ast:Word -> ast:${b}`),
+    "ast:ArrayElem -> ast:ArrayExpr",
+    "ast:ArrayExpr -> ast:Assign",
+    ...["Word", "Assign", ...SHELL_ARITH].map((a) => `ast:${a} -> semantic:ShellCommand`),
+    // shell: definitions into reads, call bindings (arguments, caller values, assignments seen after the call)
+    ...[...["Assign", "WordIter", "ParamExp", ...SHELL_ARITH].map((a) => `ast:${a}`), "semantic:StandardStream"]
+        .concat(["CallOutput", "ImplicitInput", "ShellParameter"].map((a) => `semantic:${a}`))
+        .flatMap((a) =>
+            [
+                "ast:ParamExp",
+                "ast:Word",
+                "semantic:ImplicitInput",
+                "semantic:CallOutput",
+                "semantic:EnvironmentEntry",
+            ].map((b) => `${a} -> ${b}`)
+        ),
+    "semantic:ShellParameter -> ast:WordIter",
+    "ast:Word -> semantic:ShellParameter",
+    "semantic:ShellParameter -> semantic:ShellParameter", // `source f` without arguments: the caller's parameters
+    // shell: streams and files
+    ...["ast:Word", "semantic:FileRead", "semantic:StandardStream"].map((a) => `${a} -> semantic:StandardStream`),
+    ...["semantic:FileWrite", "ast:CmdSubst", "ast:ProcSubst"].map((b) => `semantic:StandardStream -> ${b}`),
+    "ast:Word -> semantic:FileWrite",
+    "ast:Word -> semantic:FileRead",
+    // YAML to shell: interpolations into the covering word part, the environment and runner into free reads
+    ...[...SHELL_PARTS, "Word"].map((b) => `semantic:Interpolation -> ast:${b}`),
+    ...["semantic:EnvironmentEntry", "synthetic:RunnerVariable"].flatMap((a) =>
+        ["ast:ParamExp", "ast:Word", "semantic:ImplicitInput", "semantic:EnvironmentEntry"].map((b) => `${a} -> ${b}`)
+    ),
 ];
