@@ -104,7 +104,8 @@ describe("shell definitions and references", () => {
 
     it("iterates loops to a fixed point: a value assigned later in the body reaches the next iteration", () => {
         const t = sh('X=a\nwhile read -r line; do echo "$X"; X="$line"; done < list.txt\necho "$X"');
-        expect(t.origins(t.read("$X"))).toEqual(["constant X=a", "file-content FileRead"]);
+        // Phase 5: the file's content comes from its version at job start (list.txt is not written earlier).
+        expect(t.origins(t.read("$X"))).toEqual(["constant X=a", "initial-file ResourceVersion"]);
         expect(t.kinds(t.path(t.sem("FileRead", "< list.txt").id, t.read("$X")))).toEqual([
             "value/STDIN",
             "member/REACHES",
@@ -207,7 +208,8 @@ describe("shell processes and scopes", () => {
             "value/STDOUT",
         ]);
         expect(p.certainty).toBe("possible");
-        expect(t.ends(t.assign("A=v"))).toEqual(["file-write"]);
+        // Phase 5: past the file write into the file's version, which no later operation reads.
+        expect(t.ends(t.assign("A=v"))).toEqual(["file-state"]);
         expect(t.h.props(t.sem("FileWrite", "> out.txt"))).toEqual({ path: "out.txt", append: false, fd: "1" });
         expect([...FILTERS]).toContain("tr");
     });
@@ -312,7 +314,9 @@ describe("shell streams, files and boundaries", () => {
             "transform/FILTER",
             "value/STDOUT",
         ]);
-        expect(t.ends(t.assign("V=$(cat version.txt)"))).toEqual(["runner-file"]);
+        // Phase 5: the record's value also reaches its runner-state version (the step has no id: dropped; any text $V
+        // brings may start other records: unknown-record).
+        expect(t.ends(t.assign("V=$(cat version.txt)"))).toEqual(["dropped-record", "runner-file", "unknown-record"]);
         expect(t.h.all("Output").concat(t.h.all("CallOutput"))).toEqual([]);
         // $GITHUB_OUTPUT itself is a free read (Stage 5 binds the runner variable).
         expect(t.shell[0].free.map((x) => x.name)).toEqual(["GITHUB_OUTPUT"]);
@@ -334,7 +338,8 @@ describe("shell streams, files and boundaries", () => {
             "value/STDIN",
             "value/STDOUT",
         ]);
-        expect(t.ends(t.assign("M=hi"))).toEqual(["log", "runner-file"]);
+        // Phase 5: also into the step's summary version.
+        expect(t.ends(t.assign("M=hi"))).toEqual(["job-summary", "log", "runner-file"]);
     });
 
     it("models parameter expansion operators", () => {

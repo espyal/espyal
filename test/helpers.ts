@@ -115,4 +115,14 @@ export const ALLOWED = [
     ...["semantic:EnvironmentEntry", "synthetic:RunnerVariable"].flatMap((a) =>
         ["ast:ParamExp", "ast:Word", "semantic:ImplicitInput", "semantic:EnvironmentEntry"].map((b) => `${a} -> ${b}`)
     ),
+    // Phase 5 runner state: written values into runner-file records (versions, step outputs), versions into reads
+    ...[...SHELL_PARTS.map((a) => `ast:${a}`), "ast:Word", "semantic:StandardStream", "semantic:FileWrite"].flatMap(
+        (a) => ["state:ResourceVersion", "semantic:CallOutput"].map((b) => `${a} -> ${b}`)
+    ),
+    ...["ast:ParamExp", "ast:Word", "semantic:ImplicitInput", "semantic:EnvironmentEntry"]
+        .concat(["ContextAccess", "IndexAccess"].map((r) => `ast:${r}`))
+        .map((b) => `state:ResourceVersion -> ${b}`),
+    // Phase 5 part B: files (a write into its version, an append's earlier content into it, a version into a FileRead)
+    "state:ResourceVersion -> state:ResourceVersion",
+    "state:ResourceVersion -> semantic:FileRead",
 ];

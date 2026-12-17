@@ -3,10 +3,12 @@
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
 import { bindScripts } from "./bash/binding.js";
+import { runnerOperations } from "./bash/runner-adapter.js";
 import { ingestShell, LANGUAGE as BASH, SHEBANG, SHELL_EXT, shellDiagnostic, shellFile } from "./bash/frontend.js";
 import type { ShellAnalysis, ShellRoot } from "./bash/semantics.js";
 import { Graph, locator } from "./graph.js";
 import { dataflow } from "./gha/dataflow.js";
+import { runnerState } from "./gha/runner/state.js";
 import { githubActions, type GhaFile } from "./gha/semantics.js";
 import { nodeId } from "./schema.js";
 import { ingestYaml } from "./yaml/frontend.js";
@@ -131,12 +133,16 @@ export function buildGraph(
         else files.push({ owner: fileId, file: s.path, result: r });
     });
     // Inline scripts and shell files are analysed together inside githubActions (pass 4c, before implicit bindings).
-    const shell = githubActions(g, gha, { roots: files, paths: new Set([...paths, ...sources.map((s) => s.path)]) });
+    const all = new Set([...paths, ...sources.map((s) => s.path)]);
+    const shell = githubActions(g, gha, { roots: files, paths: all });
     dataflow(g);
     bindScripts(
         g,
         shell.filter((a) => g.node(a.owner).type === "Script")
     );
+    // Last: what the runner does with the files and environment the programs use (Phase 5).
+    const { ops, reads } = runnerOperations(g, shell);
+    runnerState(g, ops, reads, all);
     const dangling = g.dangling();
     if (dangling.length)
         throw new Error(`espyal: ${dangling.length} dangling relationship(s), first ${JSON.stringify(dangling[0])}`);

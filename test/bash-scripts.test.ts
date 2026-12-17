@@ -160,7 +160,7 @@ describe("execution of a repository script", () => {
                 .trace({ from: [input(t, "v")] })
                 .paths.map((x) => x.end.kind)
                 .sort()
-        ).toEqual(["external-command", "file-write", "file-write"]);
+        ).toEqual(["external-command", "file-state", "file-state"]); // Phase 5: into the files' versions
     });
 
     it("returns a script's output to the invocation that ran it, not to the other", () => {
@@ -227,7 +227,8 @@ describe("environment of a child process", () => {
 
     it("passes exported variables and the command's own assignments, never unexported ones", () => {
         expect(t.origins(read("scripts/env.sh", "EXP"))).toEqual(["constant Assign EXP"]);
-        expect(t.origins(read("scripts/env.sh", "IN"))).toEqual(["file-content FileRead"]);
+        // Phase 5: in.txt is read before env.sh writes it: its content at job start.
+        expect(t.origins(read("scripts/env.sh", "IN"))).toEqual(["initial-file ResourceVersion in.txt"]);
         // Hard negative: LOC is a shell variable of the caller, not in the child's environment.
         expect(t.path(t.at("Assign", WF, "LOC=unexported"), read("scripts/env.sh", "LOC"))).toBeNull();
         expect(t.origins(read("scripts/env.sh", "LOC"))).toEqual(["caller EnvironmentEntry LOC"]);

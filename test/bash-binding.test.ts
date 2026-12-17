@@ -81,7 +81,8 @@ describe("environment channel", () => {
         ]);
         expect(p.edges[1]).toMatchObject({ channel: "environment", certainty: "definite" });
         expect(p.certainty).toBe("definite");
-        expect(t.ends(v)).toEqual(["external-command", "file-write"]);
+        // Phase 5: past the file write into the file's version, which no later operation reads.
+        expect(t.ends(v)).toEqual(["external-command", "file-state"]);
         expect(t.origins(t.read("$V", 1))).toEqual(["constant EnvVar V"]);
         expect(t.path(entry, t.read("$V"))!.edges[0]).not.toHaveProperty("call");
     });
@@ -140,7 +141,7 @@ describe("environment channel", () => {
         const [p] = t.f.trace({ to: [t.read("$FOO")] }).paths;
         expect(p.end).toEqual({
             kind: "unknown-variable",
-            detail: "FOO: not declared in YAML env, not a runner variable; may be set through GITHUB_ENV by an earlier step (Phase 5) or unset",
+            detail: "FOO: not declared in YAML env, not a runner variable, not written to GITHUB_ENV by an earlier step of the job that Espyal parses (opaque actions or unparsed programs may still set it)",
         });
     });
 

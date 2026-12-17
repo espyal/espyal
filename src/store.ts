@@ -2,7 +2,7 @@
 // relationship tables (see schema.ts). Loading uses COPY from batched UNWIND parameters, as TaintWire does.
 import { existsSync, rmSync } from "node:fs";
 import lbug from "@ladybugdb/core";
-import { SHELL_PARSER } from "./bash/frontend.js";
+import { SHELL_PARSER } from "./bash/version.js";
 import type { Graph } from "./graph.js";
 import { META, NODE, NODE_COLUMNS, REL_COLUMNS, RELATIONS, SCHEMA_VERSION, SOURCE } from "./schema.js";
 import type { Source } from "./generate.js";

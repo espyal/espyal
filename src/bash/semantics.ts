@@ -169,6 +169,11 @@ export type ShellAnalysis = {
 };
 export type ShellRoot = { owner: string; file: string; result: ShellResult };
 
+/** An inline script's start directory, relative to the workspace, from its `working-directory` (null: the workspace
+ * root); "?" when computed or absolute. */
+export const startDirectory = (wd: string | null | undefined) =>
+    wd == null ? "." : /\$\{\{|^[/~]/.test(wd) ? "?" : posix.normalize(wd).replace(/(.)\/$/, "$1");
+
 type Def = { id: string; kind: FlowKind; value: boolean };
 const ENTRY: Def = { id: "", kind: "value", value: true }; // the value the body starts with (caller / environment)
 const UNSET: Def = { id: "-", kind: "value", value: false }; // `unset X`, `local X`: no value
@@ -424,7 +429,7 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
     // when computed or absolute) and, in a composite action, the action's directory ($GITHUB_ACTION_PATH).
     const self = g.node(r.owner).type === "File" ? world.files.get(r.file)! : null;
     const wd = self ? null : (g.props(r.owner).workingDirectory as string | null | undefined);
-    const start = wd == null ? "." : /\$\{\{|^[/~]/.test(wd) ? "?" : posix.normalize(wd).replace(/(.)\/$/, "$1");
+    const start = startDirectory(wd);
     const actionDir = !self && /(^|\/)action\.ya?ml$/.test(r.file) ? posix.dirname(r.file) : null;
 
     // Functions, in source order; `shift` / `set --` in a body moves arguments between positional parameters.

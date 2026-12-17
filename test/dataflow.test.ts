@@ -408,9 +408,13 @@ describe("interprocedural data flow", () => {
         for (const e of g.edges.filter((e) => e.rel === "FLOWS_TO")) {
             const [from, to] = [g.node(e.from), g.node(e.to)];
             expect(["Script", "Condition"]).not.toContain(from.type);
-            // Phase 4: a process-environment entry flows only into the shell code of its own command.
-            if (from.type === "EnvironmentEntry" && from.language !== "bash")
+            // Phase 4: a process-environment entry flows only into the shell code of its own command (within that
+            // command's source range), never into another step's script of the same file.
+            if (from.type === "EnvironmentEntry" && from.language !== "bash") {
+                const cmd = g.node(t.h.props(from).command as string);
                 expect([to.language, to.file]).toEqual(["bash", from.file]);
+                expect([to.startOffset! >= cmd.startOffset!, to.endOffset! <= cmd.endOffset!]).toEqual([true, true]);
+            }
         }
         const value = callOut(run, "value");
         expect(t.h.props(g.node(value))).toEqual({ provider: "command", opaque: true });
@@ -489,6 +493,7 @@ describe("data-flow graph integrity", () => {
             // Phase 4: shell reads (by a command or process, through a bash AST access node) beside expression reads.
             if (g.node(e.from).language === "bash") {
                 expect(["ShellCommand", "ShellProcess"]).toContain(g.node(e.from).type);
+                expect(g.node(e.to).type).toBe("ShellVariable");
                 expect(g.node(p.access)).toMatchObject({ layer: "ast", language: "bash" });
                 continue;
             }

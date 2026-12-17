@@ -244,3 +244,29 @@ describe("review: summaries propagate callees first", () => {
         expect([s.reaches("v", WF, "> out.txt"), s.shellDiagnostics()]).toEqual(["possible", []]);
     });
 });
+
+// Phase 5, Stage 1: two fixes the mutation check found unguarded.
+describe("review: strengthened guards", () => {
+    it("does not leak a function-local export into the caller's environment", () => {
+        const child = { "c.sh": '#!/bin/bash\necho "$X" > child.txt\n' };
+        const t = step('f() { local X; export X=const; }\nX="$V"\nf\n./c.sh', child);
+        expect(t.reaches("v", "c.sh", "> child.txt")).toBe("none");
+    });
+
+    it("keeps every target of a call site: each call edge into a resolved file is marked assumed-checkout", () => {
+        const t = build({
+            [WF]: job([...run('./two.sh "$V"', ["        working-directory: a", ...ENV]), ...run('./a/two.sh "$V"')]),
+            "a/two.sh": '#!/bin/bash\n./x.sh "$1"\n',
+            "x.sh": '#!/bin/bash\necho "$1" > root.txt\n',
+        });
+        const [p] = t.f.trace({
+            from: [t.h.one("Input", { name: "v" }).id],
+            to: [t.at("FileWrite", "x.sh", "> root.txt")],
+            maxCallDepth: 16,
+        }).paths;
+        expect(p.edges.filter((e) => e.call).map((e) => [e.call, e.workspace])).toEqual([
+            ["enter", "assumed-checkout"],
+            ["enter", "assumed-checkout"],
+        ]);
+    });
+});

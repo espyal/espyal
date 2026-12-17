@@ -97,6 +97,20 @@ const shell = {
     yamlOriginsIntoShellFiles: 0, // YAML Input / EnvVar / ContextProperty origins whose forward trace reaches a shell file
     yamlOrigins: 0,
 };
+// Runner state (Phase 5): resources and versions, records by runner file, file reads by what they see, and Phase 2
+// `runtime` env references that now receive a GITHUB_ENV version.
+const runner = {
+    resourcesByKind: {},
+    fileResourcesByBase: {},
+    symbolicByKind: {},
+    versionsByContent: {},
+    versionsByCertainty: {},
+    dropped: 0,
+    recordsByFile: {},
+    fileReads: {}, // FileRead / source READS: written (a version from a write), initial, symbolic, none
+    runtimeEnvReferences: 0,
+    runtimeEnvResolved: 0,
+};
 const tally = (m, k) => (m[k ?? "-"] = (m[k ?? "-"] ?? 0) + 1);
 let maxMs = 0;
 for (const [, , , d] of dirs) {
@@ -263,6 +277,55 @@ for (const [, , , d] of dirs) {
             tally(traversal.endKinds, p.end.kind);
         }
     }
+    const props = (id) => JSON.parse(graph.node(id).props ?? "{}");
+    const readsOf = new Map();
+    for (const e of graph.edges) {
+        if (e.rel === "WRITES" && e.props?.includes('"channel":"GITHUB_'))
+            tally(runner.recordsByFile, JSON.parse(e.props).channel);
+        if (e.rel === "READS" && graph.node(e.to).type === "ResourceVersion")
+            readsOf.set(e.from, [...(readsOf.get(e.from) ?? []), e.to]);
+    }
+    for (const n of graph.nodes.values()) {
+        if (n.type === "RunnerResource") {
+            const p = JSON.parse(n.props);
+            tally(runner.resourcesByKind, p.kind);
+            if (p.kind === "file") tally(runner.fileResourcesByBase, p.base);
+            if (p.symbolic) tally(runner.symbolicByKind, p.kind);
+        } else if (n.type === "ResourceVersion") {
+            const p = JSON.parse(n.props);
+            tally(runner.versionsByContent, p.content);
+            tally(runner.versionsByCertainty, p.certainty);
+            if (p.dropped) runner.dropped++;
+        } else if (n.type === "FileRead" || (n.type === "ShellCommand" && JSON.parse(n.props).kind === "source")) {
+            const vs = readsOf.get(n.id) ?? [];
+            if (n.type === "ShellCommand" && !vs.length) continue;
+            const res = vs.map((v) => props(props(v).resource));
+            tally(
+                runner.fileReads,
+                !vs.length
+                    ? "none"
+                    : res.some((r) => r.symbolic)
+                      ? "symbolic"
+                      : vs.every((v) => props(v).content === "initial")
+                        ? "initial"
+                        : "written"
+            );
+        }
+    }
+    const runtime = new Set();
+    for (const e of graph.edges) {
+        if (e.rel !== "REFERS_TO" || graph.node(e.from).language !== EXPR || runtime.has(e.from)) continue;
+        const p = JSON.parse(e.props);
+        if (p.context !== "env" || p.resolution !== "runtime") continue;
+        runtime.add(e.from);
+        runner.runtimeEnvReferences++;
+        if (
+            graph.edges.some(
+                (x) => x.rel === "FLOWS_TO" && x.to === e.from && graph.node(x.from).type === "ResourceVersion"
+            )
+        )
+            runner.runtimeEnvResolved++;
+    }
     bindings.localSitesWithBindings += sites.local.size;
     bindings.externalSites += sites.external.size;
 }
@@ -280,6 +343,7 @@ console.log(
             flows,
             flowNodes,
             shell,
+            runner,
             traversal: { ...traversal, ms: Math.round(traversal.ms), maxMs: Math.round(traversal.maxMs * 10) / 10 },
         },
         null,

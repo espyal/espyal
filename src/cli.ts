@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 import { existsSync, statSync, writeFileSync } from "node:fs";
 import { Command } from "commander";
-import { exportGraph, inspect, stats, toDot } from "./commands.js";
+import { exportGraph, inspect, resources, stats, toDot } from "./commands.js";
 import { FlowGraph, type FlowPath, type TraceResult } from "./flow.js";
-import { generate } from "./generate.js";
 import { SCHEMA_SOURCE } from "./gha/schema.js";
 import { GraphDb } from "./store.js";
 
@@ -28,12 +27,14 @@ const graph = program.command("graph").description("Generate and inspect reposit
 
 graph
     .command("generate <repository>")
-    .description("Parse every YAML file in a repository into a graph database")
+    .description("Parse every YAML and shell file in a repository into a graph database")
     .requiredOption("-o, --output <file>", "Graph database to create")
     .option("-f, --force", "Overwrite the output if it exists")
     .action(async (repository: string, opts: { output: string; force?: boolean }) => {
         if (!existsSync(repository) || !statSync(repository).isDirectory())
             throw new Error(`${repository} is not a directory`);
+        // Loaded here only: the generator pulls in the shell parser (WASM), which inspection commands do not need.
+        const { generate } = await import("./generate.js");
         const { sources, graph: g, summary } = generate(repository);
         const t0 = performance.now();
         await GraphDb.write(
@@ -116,6 +117,15 @@ graph
             console.log(
                 `\nshell: inline scripts ${sh.inline.parsed} parsed, ${sh.inline.unsupported} unsupported, ${sh.inline.ambiguous} ambiguous, ${sh.inline.parseErrors} with syntax errors; shell files ${sh.files.parsed} parsed, ${sh.files.unsupported} unsupported, ${sh.files.parseErrors} with syntax errors; ${sh.astNodes} bash AST nodes, ${sh.interpolations} interpolations`
             );
+            const rs = s.runner;
+            const list = (o: Record<string, number>) =>
+                Object.entries(o)
+                    .map(([x, n]) => `${x} ${n}`)
+                    .join(", ") || "none";
+            console.log(
+                `\nrunner: ${rs.resources} resources (${list(rs.byKind)}), ${rs.symbolic} symbolic; ${rs.versions} versions (${list(rs.byContent)}), ${rs.dropped} dropped`
+            );
+            console.log(`  records: ${list(rs.records)}`);
             console.log("\ndiagnostics:");
             if (!s.diagnostics.length) console.log("  none");
             for (const x of s.diagnostics) row(x.count, `${x.language} ${x.code}`);
@@ -158,6 +168,40 @@ graph
                 });
                 out(o.format === "json" ? JSON.stringify(r, null, 2) + "\n" : flowText(fg, r));
             })
+    );
+
+graph
+    .command("resources <db>")
+    .description("Runner-managed state: each resource with its versions, their writers and readers")
+    .option("--json", "Print JSON")
+    .action((db: string, opts: { json?: boolean }) =>
+        withDb(db, async (d) => {
+            const rs = await resources(d);
+            if (opts.json) return void out(JSON.stringify(rs, null, 2) + "\n");
+            const loc = (o: { type: string; name: string | null; file: string | null; line: number | null }) =>
+                `${o.type}${o.name !== null ? ` ${JSON.stringify(o.name)}` : ""}${o.file ? ` ${o.file}:${o.line}` : ""}`;
+            const lines = [`${rs.length} resource(s)`];
+            for (const r of rs) {
+                lines.push(
+                    "",
+                    `${r.kind}${r.base ? ` (${r.base})` : ""} ${r.name === null ? "(symbolic)" : JSON.stringify(r.name)} in ${r.scope.type} ${JSON.stringify(r.scope.name ?? r.scope.id)}`
+                );
+                r.versions.forEach((v, i) => {
+                    const label = v.step && (v.step.name ?? v.step.stepId);
+                    const step = !v.step
+                        ? "job start"
+                        : label
+                          ? `step ${JSON.stringify(label)}`
+                          : `the step at line ${v.step.line}`;
+                    lines.push(
+                        `  ${i + 1}. after ${step}: ${v.certainty}, content ${v.content}${v.dropped ? ", dropped" : ""}${v.reason ? ` (${v.reason})` : ""}`
+                    );
+                    for (const w of v.writers) lines.push(`     written by ${loc(w)}`);
+                    for (const x of v.readers) lines.push(`     read by ${loc(x)}`);
+                });
+            }
+            out(lines.join("\n") + "\n");
+        })
     );
 
 graph

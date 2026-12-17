@@ -8,8 +8,9 @@ export const SOURCE = "Source"; // file text, so locations can be sliced back to
 export const META = "Meta"; // facts about the generation run (duration, counts), as key/value strings
 /** Version of the tables and relationship vocabulary; stored in Meta.schemaVersion. Databases of another version are
  * refused on open. 1: Phase 1, 2: Phase 2 (neither recorded it), 3: data flow (READS, WRITES, FLOWS_TO), 4: shell
- * scripts (bash AST rows, shell File nodes, Interpolation; Meta.shellParser; CALLS_SCRIPT). */
-export const SCHEMA_VERSION = 4;
+ * scripts (bash AST rows, shell File nodes, Interpolation; Meta.shellParser; CALLS_SCRIPT), 5: runner state (layer
+ * "state": RunnerResource, ResourceVersion). */
+export const SCHEMA_VERSION = 5;
 
 // `end` is a Cypher keyword, hence *Offset (as in TaintWire).
 export const NODE_COLUMNS = {
@@ -35,8 +36,9 @@ export const REL_COLUMNS = { key: "STRING", idx: "INT64", props: "STRING" } as c
 /** repository: Repository/File; ast: native parser nodes (YAML, expressions in YAML scalars, shell); semantic:
  * meaning derived from the AST, each node DERIVED_FROM one AST node; synthetic: declarations the platform provides,
  * which no repository source declares (GitHub contexts, secret and variable identities); reference: targets that are
- * not in the repository (external) or could not be found (unresolved); diagnostic: parser and pass reports. */
-export type Layer = "repository" | "ast" | "semantic" | "synthetic" | "reference" | "diagnostic";
+ * not in the repository (external) or could not be found (unresolved); diagnostic: parser and pass reports; state:
+ * runner-managed state (environment, outputs, files …) and its versions over a job's steps. */
+export type Layer = "repository" | "ast" | "semantic" | "synthetic" | "reference" | "diagnostic" | "state";
 
 /** Every relationship Espyal generates, in layer order. Each table exists from open(), so an unused one is zero rows. */
 export const RELATIONS = [

@@ -1,7 +1,6 @@
 // Bash / POSIX shell frontend: the native AST of sh-syntax (mvdan/sh compiled to WASM; parsing only, nothing is run),
 // node for node, as graph rows. Offsets are UTF-16 offsets into the parsed text; the caller maps them to the file
 // (identity for a shell file, back through the YAML scalar for a `run:` script).
-import { createRequire } from "node:module";
 import {
     BinAritOperator,
     BinCmdOperator,
@@ -23,7 +22,7 @@ import type { Precision } from "../gha/expressions.js";
 import { nodeId } from "../schema.js";
 
 export const LANGUAGE = "bash";
-export const SHELL_PARSER = `sh-syntax ${createRequire(import.meta.url)("sh-syntax/package.json").version}`;
+export { SHELL_PARSER } from "./version.js";
 
 export type Dialect = "bash" | "posix";
 /** Parsed-text [start, end) -> its location in the file and how exact that is (see Precision). */

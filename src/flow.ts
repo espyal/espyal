@@ -1,7 +1,9 @@
 // Context-sensitive data-flow traversal over FLOWS_TO. The stored graph shares every definition between its invocations
 // and labels call-entry / call-return edges with their site; this traversal is where invocation contexts are enforced:
 // a state is (node, call string), entering pushes the site, returning must pop the same site (or, with an empty call
-// string, returns to any caller: the value was reached inside the definition). Cypher's variable-length paths cannot
+// string, returns to any caller: the value was reached inside the definition). An edge that crosses several nested
+// invocations at once (runner state written in a shell file run by a composite action's step) lists them in `sites`,
+// outermost first, ending with `site`: it pushes or pops them together. Cypher's variable-length paths cannot
 // match calls with returns, so the FLOWS_TO edges are loaded and searched here (breadth-first: shortest paths first).
 import type { Graph } from "./graph.js";
 import { NODE } from "./schema.js";
@@ -189,6 +191,7 @@ export class FlowGraph {
             for (const e of edges) {
                 const call = e.props.call as string | undefined;
                 const site = e.props.site as string;
+                const chain = (e.props.sites as string[] | undefined) ?? [site];
                 let stack = st.stack;
                 let unknownCaller = false;
                 // Forward, entering pushes; backward, a return edge is the way into the callee.
@@ -198,19 +201,21 @@ export class FlowGraph {
                     if (stack.length) continue;
                     unknownCaller = true;
                 } else if (call !== undefined && push) {
-                    if (stack.includes(site)) {
+                    if (chain.some((x) => stack.includes(x))) {
                         stop(`recursive invocation at ${site} not expanded`);
                         continue;
                     }
-                    if (stack.length >= maxCall) {
+                    if (stack.length + chain.length > maxCall) {
                         stop(`call depth bound ${maxCall} reached`);
                         continue;
                     }
-                    stack = [...stack, site];
+                    stack = [...stack, ...chain];
                 } else if (call !== undefined) {
-                    if (!stack.length) unknownCaller = true;
-                    else if (stack[stack.length - 1] === site) stack = stack.slice(0, -1);
-                    else continue; // another invocation's binding: not on this path
+                    // The innermost sites of the call string must be the chain's (fewer when the path started inside).
+                    const n = Math.min(stack.length, chain.length);
+                    if (stack.slice(-n).some((x, i) => x !== chain[chain.length - n + i])) continue; // another invocation's binding: not on this path
+                    unknownCaller = n < chain.length;
+                    stack = stack.slice(0, stack.length - n);
                 }
                 moves++;
                 if (st.depth >= maxDepth) {
@@ -331,7 +336,12 @@ export class FlowGraph {
                     detail: `consumed by ${String(p.field)} at ${String(p.path)}${on ? ` (${on.type})` : ""}`,
                 };
             }
+            // A file write ending a path (a `to` target) is explained as the write, though its versions continue.
+            if (n.type === "FileWrite" && n.language === "bash") return this.shell(n, true);
             if (outs) return { kind: "context", detail: "continues only in another invocation context" };
+            if (n.type === "ResourceVersion") return this.version(n, true);
+            if (n.type === "CallOutput" && p.provider === "command")
+                return { kind: "unreferenced-output", detail: `step output ${n.name} is not referenced` };
             if (n.language === "bash") return this.shell(n, true);
             if (n.type === "Argument") {
                 const site = this.declaredBy.get(id);
@@ -385,6 +395,7 @@ export class FlowGraph {
             return { kind: "aggregate", detail: `the whole ${String(r.context)} context (members not followed)` };
         }
         if (n.language === "bash" && n.type !== "Interpolation") return this.shell(n, false);
+        if (n.type === "ResourceVersion") return this.version(n, false);
         switch (n.type) {
             case "Script":
                 return { kind: "constant", detail: "command text without expressions" };
@@ -441,6 +452,49 @@ export class FlowGraph {
                 detail: `${n.type} ${JSON.stringify(n.name ?? n.value ?? "")} has a literal value`,
             };
         return { kind: "origin", detail: `no incoming flow into this ${n.type}` };
+    }
+
+    /** Where a value written to runner-managed state stops (no step reads this version), or where one read from it
+     * starts (a file's content at job start, a file whose path is not static, literal record text). */
+    private version(n: FlowNode, forward: boolean): Boundary {
+        const p = n.props;
+        const res = this.nodes.get(p.resource as string);
+        const kind = res?.props.kind;
+        if (kind === "artifact" || kind === "cache")
+            return {
+                kind,
+                detail: `${kind} ${n.name ?? "(name not static)"}: content not modelled (${String(p.lifecycle)} lifecycle)`,
+            };
+        if (kind === "file") {
+            const path = `${String(res!.props.base)} file ${n.name ?? "(path not static)"}`;
+            if (p.content === "initial")
+                return {
+                    kind: "initial-file",
+                    detail: `${path} at job start: ${p.snapshot ? `the repository file (${String(p.assumption)})` : String(p.reason)}`,
+                };
+            return forward
+                ? { kind: "file-state", detail: `${path}: read by no later operation of its job` }
+                : {
+                      kind: "file-state",
+                      detail: `${path}: ${String(p.reason ?? (p.content === "known" ? "written as literal text" : "content not known statically"))}`,
+                  };
+        }
+        if (!forward)
+            return p.content === "known"
+                ? { kind: "constant", detail: `${n.name ?? "a record"}: written as literal text` }
+                : { kind: "runner-state", detail: `${n.name ?? "a record"}: content not known statically` };
+        if (p.dropped) return { kind: "dropped-record", detail: `${n.name}: ${String(p.reason)}` };
+        if (res?.props.symbolic)
+            return { kind: "unknown-record", detail: `a record whose name is not known statically (${String(kind)})` };
+        if (kind === "summary") return { kind: "job-summary", detail: "written to the job summary (a sink)" };
+        if (kind === "path") return { kind: "path-entry", detail: `${n.name} prepended to PATH for later steps` };
+        return {
+            kind: "runner-state",
+            detail:
+                kind === "state"
+                    ? String(p.reason)
+                    : `${String(kind)} ${n.name} after ${p.after === undefined ? "?" : "its step"}: read by no later step`,
+        };
     }
 
     /** Bash nodes: where a value stops (forward) or comes from (backward). */
@@ -516,13 +570,18 @@ export class FlowGraph {
             case "CallOutput":
                 return { kind: "unbound", detail: `${n.name}: no assignment bound` };
         }
-        if (n.name && (n.type === "ParamExp" || n.type === "Word"))
+        if (n.name && (n.type === "ParamExp" || n.type === "Word")) {
+            const writers = ((p.unknownEnvWriters as string[] | undefined) ?? []).map((s) => {
+                const st = this.nodes.get(s);
+                return `${st?.name ?? String(st?.props.id ?? "a step")} (line ${st?.line ?? "?"})`;
+            });
             return {
                 kind: "unknown-variable",
                 detail: /\.ya?ml$/i.test(n.file ?? "")
-                    ? `${n.name}: not declared in YAML env, not a runner variable; may be set through GITHUB_ENV by an earlier step (Phase 5) or unset`
+                    ? `${n.name}: not declared in YAML env, not a runner variable, not written to GITHUB_ENV by an earlier step of the job that Espyal parses (opaque actions or unparsed programs may still set it)${writers.length ? `; earlier step(s) ${writers.join(", ")} write GITHUB_ENV records whose names are not static (may set it)` : ""}`
                     : `${n.name}: no definition in the script; its environment comes from where it is executed (not bound)`,
             };
+        }
         return { kind: "constant", detail: "literal shell text" };
     }
 

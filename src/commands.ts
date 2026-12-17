@@ -104,6 +104,31 @@ export async function stats(db: GraphDb, dbPath: string) {
         astNodes: await count(`MATCH (n:${NODE} {layer: 'ast', language: 'bash'}) RETURN count(n) AS n`),
         interpolations: await count(`MATCH (n:${NODE} {type: 'Interpolation'}) RETURN count(n) AS n`),
     };
+    // Runner state (Phase 5): resources by kind, versions by content, symbolic / dropped, records by runner file.
+    const states = await db.query(`MATCH (n:${NODE} {layer: 'state'}) RETURN n.type AS t, n.props AS p`);
+    const records = await db.query(`MATCH ()-[e:WRITES]->() RETURN e.props AS p`);
+    const by = (rows: Record<string, unknown>[], k: string) => {
+        const out: Record<string, number> = {};
+        for (const r of rows) {
+            const v = JSON.parse((r.p as string) ?? "{}")[k];
+            if (v !== undefined) out[String(v)] = (out[String(v)] ?? 0) + 1;
+        }
+        return Object.fromEntries(Object.entries(out).sort());
+    };
+    const resourceRows = states.filter((r) => r.t === "RunnerResource");
+    const versionRows = states.filter((r) => r.t === "ResourceVersion");
+    const runner = {
+        resources: resourceRows.length,
+        byKind: by(resourceRows, "kind"),
+        symbolic: by(resourceRows, "symbolic").true ?? 0,
+        versions: versionRows.length,
+        byContent: by(versionRows, "content"),
+        dropped: by(versionRows, "dropped").true ?? 0,
+        records: by(
+            records.filter((r) => /"channel":"GITHUB_/.test(String(r.p))),
+            "channel"
+        ),
+    };
     return {
         files: await count(`MATCH (n:${NODE} {layer: 'repository', type: 'File'}) RETURN count(n) AS n`),
         documents: await count(`MATCH (n:${NODE} {language: 'yaml', type: 'Document'}) RETURN count(n) AS n`),
@@ -118,6 +143,7 @@ export async function stats(db: GraphDb, dbPath: string) {
         expressions,
         flows,
         shell,
+        runner,
         diagnostics: (
             await db.query(
                 `MATCH (n:${NODE} {layer: 'diagnostic'}) RETURN n.language AS language, n.name AS code, count(*) AS n ORDER BY language, code`
@@ -127,6 +153,109 @@ export async function stats(db: GraphDb, dbPath: string) {
         databaseBytes: statSync(dbPath).size,
         meta,
     };
+}
+
+/** Every RunnerResource with its scope and its versions in PRECEDES order: the step after which each holds, its
+ * certainty and content, and the operations that write and read it (with locations). */
+export async function resources(db: GraphDb) {
+    const props = (p: unknown) => (p ? (JSON.parse(p as string) as Record<string, unknown>) : {});
+    const at = (r: Record<string, unknown>, k: string) => ({
+        id: r[`${k}Id`] as string,
+        type: r[`${k}Type`] as string,
+        name: (r[`${k}Name`] as string | null) ?? null,
+        file: (r[`${k}File`] as string | null) ?? null,
+        line: r[`${k}Line`] === null ? null : Number(r[`${k}Line`]),
+    });
+    const node = (k: string) =>
+        `${k}.id AS ${k}Id, ${k}.type AS ${k}Type, ${k}.name AS ${k}Name, ${k}.file AS ${k}File, ${k}.line AS ${k}Line`;
+    const rows = await db.query(
+        `MATCH (r:${NODE} {type: 'RunnerResource'}) RETURN r.id AS id, r.name AS name, r.props AS p ORDER BY id`
+    );
+    const versions = await db.query(
+        `MATCH (r:${NODE} {type: 'RunnerResource'})-[:DECLARES]->(v:${NODE}) RETURN r.id AS r, v.id AS id, v.name AS name, v.props AS p`
+    );
+    const edges = async (rel: string) =>
+        db.query(`MATCH (o:${NODE})-[e:${rel}]->(v:${NODE} {type: 'ResourceVersion'}) RETURN v.id AS v, ${node("o")}`);
+    const writes = await edges("WRITES");
+    const reads = await edges("READS");
+    const next = new Map(
+        (
+            await db.query(
+                `MATCH (a:${NODE} {type: 'ResourceVersion'})-[:PRECEDES]->(b:${NODE}) RETURN a.id AS a, b.id AS b`
+            )
+        ).map((r) => [r.b as string, r.a as string])
+    );
+    const ids = [
+        ...new Set([
+            ...rows.map((r) => props(r.p).scope as string),
+            ...versions.map((v) => props(v.p).after as string | null).filter((x) => x !== null),
+        ]),
+    ];
+    const named = new Map(
+        (
+            await db.query(
+                `MATCH (n:${NODE}) WHERE n.id IN $ids RETURN n.id AS id, n.type AS type, n.name AS name, n.line AS line, n.props AS p`,
+                {
+                    ids,
+                }
+            )
+        ).map((n) => [
+            n.id as string,
+            {
+                id: n.id as string,
+                type: n.type as string,
+                name: (n.name as string | null) ?? null,
+                stepId: (props(n.p).id as string | undefined) ?? null,
+                line: n.line === null ? null : Number(n.line),
+            },
+        ])
+    );
+    // PRECEDES order: each version after the one preceding it (a first version has none), computed once per version.
+    const rank = new Map<string, number>();
+    for (const v of versions) {
+        const chain: string[] = [];
+        let x: string | undefined = v.id as string;
+        while (x !== undefined && !rank.has(x)) {
+            chain.push(x);
+            x = next.get(x);
+        }
+        let k = x === undefined ? -1 : rank.get(x)!;
+        for (const y of chain.reverse()) rank.set(y, ++k);
+    }
+    const list = rows.map((r) => {
+        const p = props(r.p);
+        const mine = versions.filter((v) => v.r === r.id);
+        mine.sort((a, b) => rank.get(a.id as string)! - rank.get(b.id as string)!);
+        return {
+            id: r.id as string,
+            kind: p.kind as string,
+            name: (r.name as string | null) ?? null,
+            base: (p.base as string | undefined) ?? null,
+            symbolic: p.symbolic === true,
+            scope: named.get(p.scope as string) ?? {
+                id: p.scope as string,
+                type: null,
+                name: null,
+                stepId: null,
+                line: null,
+            },
+            versions: mine.map((v) => {
+                const vp = props(v.p);
+                return {
+                    id: v.id as string,
+                    step: vp.after ? (named.get(vp.after as string) ?? null) : null,
+                    certainty: vp.certainty as string,
+                    content: vp.content as string,
+                    dropped: vp.dropped === true,
+                    reason: (vp.reason as string | undefined) ?? null,
+                    writers: writes.filter((w) => w.v === v.id).map((w) => at(w, "o")),
+                    readers: reads.filter((w) => w.v === v.id).map((w) => at(w, "o")),
+                };
+            }),
+        };
+    });
+    const key = (x: (typeof list)[number]) => [x.kind, x.scope.name ?? "", x.name ?? "", x.id].join("\0");
+    return list.sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
 }
 
 /** A node with its incoming and outgoing relationships; with no id, the repository and its files. */
