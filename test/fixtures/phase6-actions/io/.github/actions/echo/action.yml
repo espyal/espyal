@@ -1,0 +1,13 @@
+name: echo
+description: Benign fixture (never executed). Echoes an input as an output.
+inputs:
+  v:
+    description: the value
+outputs:
+  x:
+    description: the echoed value
+runs:
+  using: node20
+  pre: setup.js
+  main: index.js
+  post: cleanup.js

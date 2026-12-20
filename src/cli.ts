@@ -27,7 +27,7 @@ const graph = program.command("graph").description("Generate and inspect reposit
 
 graph
     .command("generate <repository>")
-    .description("Parse every YAML and shell file in a repository into a graph database")
+    .description("Parse every YAML, shell and JavaScript file in a repository into a graph database")
     .requiredOption("-o, --output <file>", "Graph database to create")
     .option("-f, --force", "Overwrite the output if it exists")
     .action(async (repository: string, opts: { output: string; force?: boolean }) => {
@@ -73,7 +73,7 @@ graph
 graph
     .command("stats <db>")
     .description(
-        "Counts of files, nodes, relationships, references, expressions, bindings, shell scripts and diagnostics"
+        "Counts of files, nodes, relationships, references, expressions, bindings, shell scripts, JavaScript and diagnostics"
     )
     .option("--json", "Print JSON")
     .action((db: string, opts: { json?: boolean }) =>
@@ -116,6 +116,10 @@ graph
             const sh = s.shell;
             console.log(
                 `\nshell: inline scripts ${sh.inline.parsed} parsed, ${sh.inline.unsupported} unsupported, ${sh.inline.ambiguous} ambiguous, ${sh.inline.parseErrors} with syntax errors; shell files ${sh.files.parsed} parsed, ${sh.files.unsupported} unsupported, ${sh.files.parseErrors} with syntax errors; ${sh.astNodes} bash AST nodes, ${sh.interpolations} interpolations`
+            );
+            const js = s.javascript;
+            console.log(
+                `javascript: ${js.files} files, ${js.parsed} parsed, ${js.notParsed} not parsed (too large or too deeply nested), ${js.syntaxErrors} with syntax errors; ${js.astNodes} javascript AST nodes`
             );
             const rs = s.runner;
             const list = (o: Record<string, number>) =>

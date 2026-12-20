@@ -1,0 +1,3 @@
+#!/usr/bin/env node
+// Inert fixture (parsed, never executed): a node-shebang program run directly.
+console.log(process.argv[2]);

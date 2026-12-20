@@ -22,6 +22,7 @@ export type FlowKind =
     | "predicate" // the result is a boolean computed from it
     | "selector" // chooses which value is read, without being part of it (dynamic index, hashFiles pattern)
     | "size" // the result is the length or count of it (shell `${#X}`)
+    | "store" // it becomes a part of the result (an object property, array element, or spread into one); reading the part back is `member`
     | "unknown"; // no transfer model
 
 type Role = { kind: FlowKind; certainty?: "possible" };

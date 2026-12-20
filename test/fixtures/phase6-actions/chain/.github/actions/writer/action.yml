@@ -1,0 +1,8 @@
+name: writer
+description: Benign fixture (never executed). Writes its input to a file and an output.
+inputs:
+  v:
+    description: the value
+runs:
+  using: node24
+  main: index.js

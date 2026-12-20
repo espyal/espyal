@@ -32,7 +32,29 @@ import { LANGUAGE, SHELL_EXT, shellDiagnostic, type ShellNode, type ShellResult 
 /** Commands whose standard input reaches their standard output (`transform`, possible). Everything else that is not a
  * builtin or function is opaque: its arguments and input end there, its output has no inflow. */
 export const FILTERS = new Set(["cat", "tee", "tr", "head", "tail", "cut", "sort", "uniq", "grep", "sed", "awk", "jq"]);
-/** Programs that run code of another language: their arguments end as `unsupported-language`. */
+/** Programs that run code of another language: their arguments end as `unsupported-language`, except `node` /
+ * `nodejs` running a parsed JavaScript file (bound as a program, see Program). */
+/** Node.js options whose value is the next word when not written `--opt=value` (cli.md, v24). */
+const NODE_VALUE = new Set(
+    [
+        "-r --require --import --loader --experimental-loader -C --conditions --env-file --env-file-if-exists",
+        "--input-type --title --redirect-warnings --disable-warning --inspect-port --unhandled-rejections",
+        "--dns-result-order --icu-data-dir --openssl-config --diagnostic-dir --report-dir --report-directory",
+        "--report-filename --report-signal --cpu-prof-dir --cpu-prof-name --heap-prof-dir --heap-prof-name",
+        "--test-reporter --test-reporter-destination --test-name-pattern --test-skip-pattern --watch-path",
+        "--trace-event-categories --trace-event-file-pattern --secure-heap --secure-heap-min --localstorage-file",
+    ].flatMap((l) => l.split(" "))
+);
+/** Node.js options after which no script file runs with the remaining words as its arguments. */
+const NODE_MODES = new Map([
+    ...["-e", "--eval"].map((o) => [o, "inline code (-e/--eval)"] as const),
+    ...["-p", "--print", "-pe", "-ep"].map((o) => [o, "inline code (-p/--print)"] as const),
+    ["--test", "the test runner (--test: test files run as child processes)"],
+    ["--run", "a package.json script (--run)"],
+    ...["-c", "--check"].map((o) => [o, "a syntax check (--check: nothing runs)"] as const),
+    ...["-i", "--interactive"].map((o) => [o, "an interactive session (-i)"] as const),
+    ...["-v", "--version", "-h", "--help", "--v8-options"].map((o) => [o, `information (${o}: nothing runs)`] as const),
+]);
 export const INTERPRETERS = new Set(
     "node nodejs python python2 python3 pypy pypy3 ruby perl php deno bun tsx ts-node pwsh powershell lua Rscript zsh ksh fish csh tcsh".split(
         " "
@@ -168,6 +190,19 @@ export type ShellAnalysis = {
     exported: string[]; // exported at the end of the script
 };
 export type ShellRoot = { owner: string; file: string; result: ShellResult };
+/**
+ * A program of another language that a command may run, as the shell binds it (Phase 6: a parsed JavaScript module and
+ * the modules it imports locally; filled by src/javascript/node-models.ts). Node ids by what receives them: `argv` by
+ * argv index (`node f.js a`: argv[2] = a, phase6-js-runtime.md J11) or `@` for the whole array, `env` by variable
+ * name, the standard streams it reads / writes. `shebang`: runnable directly (`./tool a`, also argv[2] = a).
+ */
+export type Program = {
+    shebang: boolean;
+    argv: Record<string, string[]>;
+    env: Record<string, string[]>;
+    stdin: string[];
+    stdout: string[];
+};
 
 /** An inline script's start directory, relative to the workspace, from its `working-directory` (null: the workspace
  * root); "?" when computed or absolute. */
@@ -268,6 +303,7 @@ type Summary = {
  * invocation modes, and the files each root sources. */
 type World = {
     paths: Set<string>;
+    programs: ReadonlyMap<string, Program>;
     files: Map<string, { root: string; shifts: boolean }>;
     fns: Map<string, Fn>;
     starts: Map<string, string[]>;
@@ -277,7 +313,13 @@ type World = {
 type Mode = "execute" | "source" | "interpreter";
 type Invocation = { path: string; mode: Mode; start: string };
 /** A callee bound at a call site: a function (`at` = its FuncDecl) or a shell file (`at` = its root). */
-type Callee = { sum: Summary | undefined; at: string; shifts: boolean; mode: "function" | "source" | "execute" };
+type Callee = {
+    sum: Summary | undefined;
+    at: string;
+    shifts: boolean;
+    mode: "function" | "source" | "execute";
+    program?: Program; // a program of another language: its nodes instead of the shell file's
+};
 type NodeInit = Parameters<Graph["addNode"]>[0] & { props: Record<string, unknown> };
 type FlowProps = {
     kind: FlowKind;
@@ -291,15 +333,22 @@ type FlowProps = {
 
 /**
  * Analyse every parsed root (inline scripts first, then files, in the given order) and add the results to `g`. `paths`:
- * every file of the repository snapshot (interpreter operands may name any of them).
+ * every file of the repository snapshot (interpreter operands may name any of them). `programs`: what other-language
+ * programs read and write (see Program): `node f.js …` and a node-shebang file run directly bind to them.
  */
-export function shellAnalysis(g: Graph, roots: ShellRoot[], paths: Iterable<string> = []): ShellAnalysis[] {
+export function shellAnalysis(
+    g: Graph,
+    roots: ShellRoot[],
+    paths: Iterable<string> = [],
+    programs: ReadonlyMap<string, Program> = new Map()
+): ShellAnalysis[] {
     const interpolated = new Set<string>();
     for (const n of g.nodes.values())
         if (n.type === "Interpolation" && n.language === LANGUAGE) interpolated.add(g.out(n.id, "DERIVED_FROM")[0].to);
     const parsed = roots.filter((r) => r.result.root);
     const world: World = {
         paths: new Set(paths),
+        programs,
         files: new Map(
             parsed
                 .filter((r) => g.node(r.owner).type === "File")
@@ -362,7 +411,7 @@ export function shellAnalysis(g: Graph, roots: ShellRoot[], paths: Iterable<stri
         }
         const sums = new Map(res.flatMap((x) => [...x.summaries]));
         const { starts } = world;
-        const state = (s: Map<string, Summary>, w: Omit<World, "paths" | "files" | "fns">) =>
+        const state = (s: Map<string, Summary>, w: Omit<World, "paths" | "files" | "fns" | "programs">) =>
             JSON.stringify([[...s], [...w.starts], [...w.modes], [...w.sourced]]);
         const same = state(sums, world) === state(prev, before);
         if (same || pass >= PASS_LIMIT) {
@@ -1259,6 +1308,8 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
             op?: number; // the path operand's index in the words (a script, source or interpreter file)
             language?: string;
             evaluates?: true;
+            code?: string; // what an interpreter runs instead of a file operand (node: inline code, stdin, --test …)
+            preload?: string[]; // node --require / --import modules, loaded before the script (not bound)
         };
         function classify(words: (string | null)[]): Classified {
             let at = 0;
@@ -1302,6 +1353,7 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
                 if (inline || i >= rest.length) return { kind: "script", name: raw, at, path: null, evaluates: true };
                 return { kind: "script", name: raw, at, path: rest[i], op: at + 1 + i };
             }
+            if (base === "node" || base === "nodejs") return nodeCommand(raw, at, rest);
             if (INTERPRETERS.has(base)) {
                 const { i, opts } = operand();
                 const inline = i < 0 || opts.some((o) => /^-(c|e|m|p|r|-eval)$/.test(o));
@@ -1311,6 +1363,39 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
             if ((raw.includes("/") && !raw.startsWith("/")) || SHELL_EXT.test(raw))
                 return { kind: "script", name: raw, at, path: raw, op: at };
             return { kind: BUILTINS.has(raw) ? "builtin" : "external", name: raw, at };
+        }
+        /** `node [options] [script | -e code | -] [arguments]` (https://nodejs.org/docs/latest-v24.x/api/cli.html): the
+         * options before the script, some with a separate value; -e / -p, `-`, --test, --run, --check and the
+         * informational options run no script file with the arguments (I4, I6). */
+        function nodeCommand(raw: string, at: number, rest: (string | null)[]): Classified {
+            const cmd = (more: Partial<Classified>): Classified => ({
+                kind: "interpreter",
+                name: raw,
+                at,
+                language: posix.basename(raw),
+                ...more,
+            });
+            const preload: string[] = [];
+            const pre = () => (preload.length ? { preload } : {});
+            for (let i = 0; i < rest.length; i++) {
+                const o = rest[i];
+                if (o === null || o === "-" || !o.startsWith("-") || o === "--") {
+                    const j = o === "--" ? i + 1 : i;
+                    if (o === "-") return cmd({ path: null, code: "code from standard input", ...pre() });
+                    if (j >= rest.length) break;
+                    return cmd({ path: rest[j], op: at + 1 + j, ...pre() });
+                }
+                const name = o.split("=")[0];
+                const mode = NODE_MODES.get(name);
+                if (mode) return cmd({ path: null, code: mode, ...pre() });
+                if (!NODE_VALUE.has(name) || o.includes("=")) {
+                    if (/^--(require|import)=/.test(o)) preload.push(o.slice(o.indexOf("=") + 1));
+                    continue;
+                }
+                const v = rest[++i];
+                if (["-r", "--require", "--import"].includes(name)) preload.push(v ?? "(computed)");
+            }
+            return cmd({ path: null, code: "code from standard input (no script operand)", ...pre() });
         }
         function info(
             n: ShellNode,
@@ -1335,6 +1420,8 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
                     path: k.path,
                     language: k.language,
                     evaluates: k.evaluates,
+                    code: k.code,
+                    preload: k.preload,
                     cwd,
                 },
                 k.name ?? undefined
@@ -1572,6 +1659,18 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
             const sum = t.sum;
             const ps = sum?.params ?? [];
             const bound: ShellNode[] = [];
+            // What receives a parameter / variable / stream of the callee: a shell node of its root or function, or
+            // a program's nodes (shell parameter N is argv[N + 1] of a node process, J11).
+            const into = (what: "ShellParameter" | "EnvironmentEntry" | "stdout" | "stdin", key: string): string[] => {
+                const pr = t.program;
+                if (!pr)
+                    return what === "stdout" || what === "stdin"
+                        ? [nodeId("StandardStream", LANGUAGE, t.at, what)]
+                        : [nodeId(what, LANGUAGE, t.at, key)];
+                if (what === "ShellParameter")
+                    return pr.argv[key === "@" || key === "*" ? "@" : String(+key + 1)] ?? [];
+                return what === "EnvironmentEntry" ? (pr.env[key] ?? []) : pr[what];
+            };
             if (zero && ps.includes("0") && expr(zero, s, c, true))
                 flow(zero.id, nodeId("ShellParameter", LANGUAGE, t.at, "0"), {
                     kind: "value",
@@ -1597,13 +1696,14 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
                 if ((!to.length && t.mode !== "function") || !expr(w, s, c, true)) return;
                 if (to.length) bound.push(w);
                 for (const p of to)
-                    flow(w.id, nodeId("ShellParameter", LANGUAGE, t.at, p), {
-                        kind: sp ? "member" : "value",
-                        certainty: p === String(at) && !t.shifts && !after ? undefined : "possible",
-                        via: "ARGUMENT",
-                        call: "enter",
-                        site,
-                    });
+                    for (const x of into("ShellParameter", p))
+                        flow(w.id, x, {
+                            kind: sp ? "member" : "value",
+                            certainty: p === String(at) && !t.shifts && !after ? undefined : "possible",
+                            via: "ARGUMENT",
+                            call: "enter",
+                            site,
+                        });
             });
             // `source f` without arguments: f sees the caller's positional parameters.
             if (t.mode === "source" && !rest.length)
@@ -1627,13 +1727,14 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
                 // A child process: only exported variables (and the command's own assignments) are in its
                 // environment; a name the caller never assigned passes on from the caller's own environment.
                 const pass = exp.has(name) ? ds : ds.filter((d) => d === ENTRY);
-                reach(pass, nodeId("EnvironmentEntry", LANGUAGE, t.at, name), name, c, {
-                    certainty: pass.length < ds.length ? "possible" : undefined,
-                    via: "INHERITS",
-                    channel: "environment",
-                    call: "enter",
-                    site,
-                });
+                for (const x of into("EnvironmentEntry", name))
+                    reach(pass, x, name, c, {
+                        certainty: pass.length < ds.length ? "possible" : undefined,
+                        via: "INHERITS",
+                        channel: "environment",
+                        call: "enter",
+                        site,
+                    });
             }
             // A child's assignments, exports and unsets never return to its parent.
             if (t.mode !== "execute") {
@@ -1648,17 +1749,13 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
                 write(name, n, s, c, { id: co, kind: "value", value: true }, false);
             }
             if (sum?.stdout) {
-                const fo = nodeId("StandardStream", LANGUAGE, t.at, "stdout");
-                flow(fo, out.get(), { kind: "value", via: "STDOUT", call: "exit", site });
+                for (const fo of into("stdout", ""))
+                    flow(fo, out.get(), { kind: "value", via: "STDOUT", call: "exit", site });
                 toOut();
             }
             if (sum?.stdin && fromIn(true))
-                flow(inp.get(), nodeId("StandardStream", LANGUAGE, t.at, "stdin"), {
-                    kind: "value",
-                    via: "STDIN",
-                    call: "enter",
-                    site,
-                });
+                for (const fi of into("stdin", ""))
+                    flow(inp.get(), fi, { kind: "value", via: "STDIN", call: "enter", site });
             return bound;
         }
 
@@ -1691,6 +1788,8 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
             };
             let bound = false;
             let missing: string | null = null;
+            // `node f.js` / `nodejs f.js` run a JavaScript program (J11); deno / bun have other process APIs.
+            const node = mode === "interpreter" && (k.language === "node" || k.language === "nodejs");
             const located = locate(k.path ?? null, s, mode === "execute" && direct);
             // Several targets (a file started from several directories): which one runs depends on how this file
             // was started, which the call string does not record: every binding here is possible.
@@ -1699,11 +1798,14 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
             const after: St[] = [];
             for (const l of located) {
                 const f = l.path === undefined ? undefined : g.nodes.get(nodeId("File", l.path));
+                const prog = l.path === undefined ? undefined : world.programs.get(l.path);
+                // A file run directly is a shell script, or a JavaScript program with a node shebang.
+                const shebang = mode === "execute" && !!prog?.shebang;
                 const ok =
                     l.path !== undefined &&
                     (mode === "interpreter"
                         ? world.paths.has(l.path)
-                        : f?.layer === "repository" && f.language === LANGUAGE);
+                        : (f?.layer === "repository" && f.language === LANGUAGE) || shebang);
                 if (!ok) {
                     missing ??=
                         l.reason ??
@@ -1713,7 +1815,40 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
                     continue;
                 }
                 const to = f?.id ?? repoFile(l.path!, language!);
-                edge("CALLS_SCRIPT", site, to, { ...props, workspace: "assumed-checkout", ambiguousStart }, k.path!);
+                const lang = shebang ? "javascript" : props.language;
+                edge(
+                    "CALLS_SCRIPT",
+                    site,
+                    to,
+                    { ...props, language: lang, workspace: "assumed-checkout", ambiguousStart },
+                    k.path!
+                );
+                if (prog && (node || shebang)) {
+                    // A program's process: argv, exported environment, streams (Phase 6; no assignments return).
+                    const callee: Callee = {
+                        sum: {
+                            assigns: [],
+                            implicit: Object.keys(prog.env).sort(),
+                            params: Object.keys(prog.argv)
+                                .filter((i) => i === "@" || +i >= 2)
+                                .map((i) => (i === "@" ? i : String(+i - 1)))
+                                .sort(),
+                            stdout: prog.stdout.length > 0,
+                            stdin: prog.stdin.length > 0,
+                            exported: [],
+                            unsets: [],
+                        },
+                        at: to,
+                        shifts: false,
+                        mode: "execute",
+                        program: prog,
+                    };
+                    const x = s.copy();
+                    for (const w of bind(callee, n, args.slice(k.op! + 1), env, x, c, ...io, exp)) used.add(w);
+                    after.push(x);
+                    bound = true;
+                    continue;
+                }
                 const t = mode === "interpreter" ? undefined : world.files.get(l.path!);
                 if (!t) continue;
                 calls.push({ path: l.path!, mode, start: l.start });

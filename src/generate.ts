@@ -1,16 +1,22 @@
-// Repository -> graph: find the YAML and shell files, run the YAML frontend on each YAML file, the GitHub Actions pass
-// over all of them, and the shell frontend on each shell file.
+// Repository -> graph: find the YAML, shell and JavaScript files, run the YAML frontend on each YAML file, the GitHub
+// Actions pass over all of them, the shell frontend on each shell file and the JavaScript frontend on each JS file.
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
 import { bindScripts } from "./bash/binding.js";
 import { runnerOperations } from "./bash/runner-adapter.js";
 import { ingestShell, LANGUAGE as BASH, SHEBANG, SHELL_EXT, shellDiagnostic, shellFile } from "./bash/frontend.js";
-import type { ShellAnalysis, ShellRoot } from "./bash/semantics.js";
+import type { Program, ShellAnalysis, ShellRoot } from "./bash/semantics.js";
 import { Graph, locator } from "./graph.js";
 import { dataflow } from "./gha/dataflow.js";
 import { runnerState } from "./gha/runner/state.js";
 import { githubActions, type GhaFile } from "./gha/semantics.js";
 import { nodeId } from "./schema.js";
+import { analyzeJavaScript, type JsAnalysis } from "./javascript/dataflow.js";
+import { ingestJavaScript, isJsFile, JS_EXT, NODE_SHEBANG, type JsFileResult } from "./javascript/frontend.js";
+import { nodeModels, processSummaries, type JsFileOperation } from "./javascript/node-models.js";
+import { nodeResolver } from "./javascript/resolve.js";
+import { bindActions } from "./javascript/binding.js";
+import { jsRunnerOperations } from "./javascript/runner-adapter.js";
 import { ingestYaml } from "./yaml/frontend.js";
 
 const SKIP_DIRS = new Set([".git", "node_modules"]);
@@ -34,17 +40,16 @@ export function repositoryFiles(root: string): string[] {
     return out.sort();
 }
 
-/** Repository-relative POSIX paths of every YAML and shell file (`*.sh`, `*.bash`, or extensionless, at most 1 MiB,
- * with a shell shebang) under `root`, sorted. Symlinks are not followed. */
+/** Repository-relative POSIX paths of every YAML, shell (`*.sh`, `*.bash`) and JavaScript (`*.js`, `*.mjs`, `*.cjs`)
+ * file, and of extensionless files of at most 1 MiB with a shell or node shebang, under `root`, sorted. Symlinks are
+ * not followed. */
 export function discover(root: string, paths = repositoryFiles(root)): string[] {
     return paths.filter((p) => {
         const name = basename(p);
-        if (isYamlPath(name) || SHELL_EXT.test(name)) return true;
-        return (
-            !extname(name) &&
-            lstatSync(join(root, p)).size <= MAX_SHEBANG_FILE &&
-            SHEBANG.test(readFileSync(join(root, p), "utf8"))
-        );
+        if (isYamlPath(name) || SHELL_EXT.test(name) || JS_EXT.test(name)) return true;
+        if (extname(name) || lstatSync(join(root, p)).size > MAX_SHEBANG_FILE) return false;
+        const text = readFileSync(join(root, p), "utf8");
+        return SHEBANG.test(text) || NODE_SHEBANG.test(text);
     });
 }
 
@@ -52,12 +57,21 @@ export type Source = { path: string; text: string };
 export type Summary = { files: number; documents: number; diagnostics: number; durationMs: number };
 
 /** Build the graph of the given sources (already read; paths repository-relative), as one repository named `name`.
- * `paths`: every file of the repository (default: the sources), which scripts may run without it being parsed. */
+ * `paths`: every file of the repository (default: the sources), which scripts may run without it being parsed.
+ * `packages`: the repository's package.json files (path -> text), which decide how `.js` files are parsed. */
 export function buildGraph(
     sources: Source[],
     name: string,
-    paths: string[] = sources.map((s) => s.path)
-): { graph: Graph; summary: Summary; shell: ShellAnalysis[] } {
+    paths: string[] = sources.map((s) => s.path),
+    packages: ReadonlyMap<string, string> = new Map()
+): {
+    graph: Graph;
+    summary: Summary;
+    shell: ShellAnalysis[];
+    js: JsFileResult[];
+    javascript: JsAnalysis;
+    node: { programs: Map<string, Program>; operations: Map<string, JsFileOperation[]> };
+} {
     const t0 = performance.now();
     const g = new Graph();
     const repo = g.addNode({
@@ -72,13 +86,16 @@ export function buildGraph(
     const files: ShellRoot[] = [];
     let documents = 0;
     let diagnostics = 0;
-    // YAML files first, then shell files (decided by extension or shebang), each in the given order.
+    // YAML files first, then shell files (decided by extension or shebang), then JavaScript files (extension or node
+    // shebang: a `.js` file is JavaScript whatever its shebang), each in the given order.
+    const jsSources = sources.filter((s) => !isYamlPath(s.path) && isJsFile(s.path, s.text));
+    const isJs = new Set(jsSources.map((s) => s.path));
     const shells = sources.flatMap((s) => {
-        const kind = isYamlPath(s.path) ? null : shellFile(s.path, s.text);
+        const kind = isYamlPath(s.path) || isJs.has(s.path) ? null : shellFile(s.path, s.text);
         return kind ? [{ ...s, kind }] : [];
     });
     const isShell = new Set(shells.map((s) => s.path));
-    const yaml = sources.filter((s) => !isShell.has(s.path));
+    const yaml = sources.filter((s) => !isShell.has(s.path) && !isJs.has(s.path));
     yaml.forEach((s, i) => {
         const fileId = g.addNode({
             id: nodeId("File", s.path),
@@ -132,28 +149,59 @@ export function buildGraph(
         if (r.error) diagnostics++;
         else files.push({ owner: fileId, file: s.path, result: r });
     });
-    // Inline scripts and shell files are analysed together inside githubActions (pass 4c, before implicit bindings).
+    // Before the shell analysis, so a script running `node x.js` finds x.js's File (Phase 4's repoFile reuses it).
+    const js = jsSources.map((s, i) => {
+        const r = ingestJavaScript(g, s, { repo, idx: yaml.length + shells.length + i, packages });
+        diagnostics += r.errors.length + (r.notParsed ? 1 : 0);
+        return r;
+    });
+    // JavaScript semantics and data flow (independent of YAML and shell), with Node.js module resolution over the
+    // snapshot and the Node.js API models; then each module's process summary, which the shell binds where a command
+    // runs it (`node f.js`, a node-shebang file).
     const all = new Set([...paths, ...sources.map((s) => s.path)]);
-    const shell = githubActions(g, gha, { roots: files, paths: all });
+    const node = nodeModels(g);
+    const javascript = analyzeJavaScript(g, js, {
+        resolve: nodeResolver(new Map(js.map((r) => [r.file, r.fileId])), all, packages),
+        models: node.models,
+    });
+    const shebangs = new Set(jsSources.filter((s) => NODE_SHEBANG.test(s.text)).map((s) => s.path));
+    const programs = processSummaries(g, javascript, shebangs);
+    // Inline scripts and shell files are analysed together inside githubActions (pass 4c, before implicit bindings).
+    const shell = githubActions(g, gha, { roots: files, paths: all, programs });
     dataflow(g);
     bindScripts(
         g,
         shell.filter((a) => g.node(a.owner).type === "Script")
     );
-    // Last: what the runner does with the files and environment the programs use (Phase 5).
-    const { ops, reads } = runnerOperations(g, shell);
+    // Local JavaScript actions: entry modules, inputs and the calling steps' environment (Phase 6, Stage 6).
+    bindActions(g, javascript);
+    // Last: what the runner does with the files and environment the programs use (Phase 5), Bash and JavaScript
+    // operations of one step in execution order.
+    const operations = node.operations(g);
+    const { ops, reads } = runnerOperations(g, shell, (at) => jsRunnerOperations(g, javascript, operations, at));
     runnerState(g, ops, reads, all);
     const dangling = g.dangling();
     if (dangling.length)
         throw new Error(`espyal: ${dangling.length} dangling relationship(s), first ${JSON.stringify(dangling[0])}`);
     const durationMs = performance.now() - t0;
-    return { graph: g, summary: { files: sources.length, documents, diagnostics, durationMs }, shell };
+    return {
+        graph: g,
+        summary: { files: sources.length, documents, diagnostics, durationMs },
+        shell,
+        js,
+        javascript,
+        node: { programs, operations },
+    };
 }
 
-/** Read and build every YAML and shell file of the repository at `root`. */
+/** Read and build every YAML, shell and JavaScript file of the repository at `root`. */
 export function generate(root: string) {
     const abs = resolve(root);
     const paths = repositoryFiles(abs);
     const sources = discover(abs, paths).map((path) => ({ path, text: readFileSync(join(abs, path), "utf8") }));
-    return { sources, ...buildGraph(sources, basename(abs), paths) };
+    // Only package.json files in the snapshot (not under node_modules, not symlinks): `.js` module systems.
+    const packages = new Map(
+        paths.filter((p) => basename(p) === "package.json").map((p) => [p, readFileSync(join(abs, p), "utf8")])
+    );
+    return { sources, ...buildGraph(sources, basename(abs), paths, packages) };
 }

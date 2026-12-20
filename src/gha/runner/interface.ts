@@ -2,15 +2,17 @@
 // file operations a program performs and the environment variables it reads but could not bind itself. The runner
 // layer, not the frontend, decides what they mean on a GitHub Actions runner (runner files, env precedence, step
 // outputs, lifecycle). Language-independent: the Bash adapter (src/bash/runner-adapter.ts) fills it from FileWrite /
-// FileRead nodes and free reads; a JavaScript frontend would fill it the same way from `fs.writeFileSync` /
-// `fs.appendFileSync` calls (path from the argument, content segments from a template literal's quasis and
-// expressions), `core.exportVariable(name, v)` / `core.setOutput(name, v)` (an append to the GITHUB_ENV / GITHUB_OUTPUT
-// runner file with the segments `name<<delim\n`, v, `\ndelim\n`) and `process.env.X` reads it cannot bind (EnvRead).
+// FileRead nodes and free reads; the JavaScript adapter (src/javascript/runner-adapter.ts) the same way from
+// `fs.writeFileSync` / `fs.appendFileSync` calls (path from the argument, content segments from a template literal's
+// quasis and expressions), `core.exportVariable(name, v)` / `core.setOutput(name, v)` (an append to the GITHUB_ENV /
+// GITHUB_OUTPUT runner file with the segments `name<<delim\n`, v, `\ndelim\n`) and the environment a JavaScript
+// action's process reads (EnvRead).
 import type { FlowKind } from "../dataflow.js";
 
 /** Where a program runs: the Step (for a composite action's inner step, that inner Step), its Job (null inside a
- * composite action definition) and, for composite inner steps, the Action. */
-export type ExecContext = { step: string; job: string | null; action?: string };
+ * composite action definition) and, for composite inner steps, the Action. `stage: "post"`: a JavaScript action's post
+ * entry, which the runner runs at job end, after every step (phase6-js-runtime.md J1). */
+export type ExecContext = { step: string; job: string | null; action?: string; stage?: "post" };
 
 /** A path a program names. `text`: normalised path relative to `base`, the runner file name (GITHUB_ENV …) for base
  * runner-file, null when not static. `startDirs`: when relative to a start directory that differs per invocation (a
@@ -22,8 +24,10 @@ export type PathRef = {
     reason?: string; // why the base is unknown
 };
 
-/** A piece of written text: static, or the value of a node spliced in (it may contain any text, newlines included). */
-export type Segment = { text: string } | { value: string; kind?: FlowKind };
+/** A piece of written text: static, or the value of a node spliced in (it may contain any text, newlines included).
+ * `delimited`: a heredoc value whose delimiter it cannot contain (@actions/core's random `ghadelimiter_<uuid>`, which
+ * the toolkit refuses to write if the value contains it, J4: file-command.ts 27-47): it cannot start records. */
+export type Segment = { text: string } | { value: string; kind?: FlowKind; delimited?: true };
 
 /** One file operation of a program. */
 export type ResourceOperation = {

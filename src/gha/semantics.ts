@@ -8,7 +8,15 @@ import { posix } from "node:path";
 import { locator, type Graph, type Loc } from "../graph.js";
 import { nodeId, type EdgeRow, type NodeRow } from "../schema.js";
 import { YamlView } from "../yaml/view.js";
-import { isFixedRunnerVariable, shellAnalysis, type ShellAnalysis, type ShellRoot } from "../bash/semantics.js";
+import { actionEnvironment, isNodeAction } from "../javascript/binding.js";
+import { inputVariable } from "../javascript/node-models.js";
+import {
+    isFixedRunnerVariable,
+    shellAnalysis,
+    type Program,
+    type ShellAnalysis,
+    type ShellRoot,
+} from "../bash/semantics.js";
 import { ingestShell, LANGUAGE as BASH, mask, placement, shellDiagnostic, type Dialect } from "../bash/frontend.js";
 import {
     align,
@@ -113,11 +121,15 @@ const VALUE_TYPES = new Set([
 ]);
 
 /** Builds the GitHub Actions semantics of `files` into `g`; returns the shell analyses of the inline scripts, then of
- * the parsed shell files `shell.roots` (analysed together: scripts run and source them). */
+ * the parsed shell files `shell.roots` (analysed together: scripts run and source them). `shell.programs`: programs of
+ * other languages commands may run (JavaScript process summaries, by repository path). */
 export function githubActions(
     g: Graph,
     files: GhaFile[],
-    shell: { roots: ShellRoot[]; paths: Iterable<string> } = { roots: [], paths: [] }
+    shell: { roots: ShellRoot[]; paths: Iterable<string>; programs?: ReadonlyMap<string, Program> } = {
+        roots: [],
+        paths: [],
+    }
 ): ShellAnalysis[] {
     const isValueSource = (id: string) => {
         const n = g.node(id);
@@ -258,12 +270,28 @@ export function githubActions(
     shellScripts();
     // 4c. Their shell semantics; a composite action's script reads, for each name it does not define, the calling step's
     // environment: an implicit input, created before pass 5 binds implicit inputs at every call site.
-    const analyses = shellAnalysis(g, [...shellRoots, ...shell.roots], shell.paths);
+    const analyses = shellAnalysis(g, [...shellRoots, ...shell.roots], shell.paths, shell.programs);
     for (const a of analyses) {
         const c = composite.get(a.owner);
         if (c)
             for (const r of a.free)
                 if (!isFixedRunnerVariable(r.name) && !Object.hasOwn(c.env, r.name)) implicit(c.def, "env", r.name);
+    }
+    // Phase 6: likewise for an inner step calling a local JavaScript action, per name its process reads (J3), except
+    // the INPUT_ names its inputs and `with:` keys set (J2: they overwrite the environment).
+    for (const d of defs) {
+        if (d.kind !== "action") continue;
+        for (const s of d.steps) {
+            if (s.callee?.kind !== "local") continue;
+            const set = new Set(
+                [...s.callee.def.callInputs.values(), ...g.out(s.id, "DECLARES").map((e) => e.to)]
+                    .filter((id) => ["Input", "Argument"].includes(g.node(id).type) && g.node(id).name !== null)
+                    .map((id) => inputVariable(g.node(id).name!))
+            );
+            for (const name of actionEnvironment(g, s.callee.def.id, shell.programs) ?? [])
+                if (!isFixedRunnerVariable(name) && !Object.hasOwn(s.env, name) && !set.has(name))
+                    implicit(d, "env", name);
+        }
     }
     // 5. Implicit inputs (caller environment, matrix, inherited secrets) bound at each local invocation site.
     implicitBindings();
@@ -1237,8 +1265,27 @@ export function githubActions(
                 });
             if (callee.kind === "external") return emit(externalOutput(site, callee, out), "external", { member }, f);
             const co = callOutputs.get(`${site}\0${out.toLowerCase()}`);
-            return co ? emit(co, resolution, { member }, f) : missing(`the callee declares no output ${out}`);
+            if (co) return emit(co, resolution, { member }, f);
+            // J4 (phase6-js-runtime.md; FileCommandManager.cs 328-351 sets any output without a manifest check): a
+            // JavaScript action's undeclared outputs are readable; written, if at all, by its program.
+            if (callee.kind === "local" && callee.def.kind === "action" && isNodeAction(g.props(callee.def.id).using))
+                return emit(undeclaredOutput(site, out), resolution, { member }, f);
+            return missing(`the callee declares no output ${out}`);
         }
+    }
+
+    /** An output a JavaScript action does not declare, at one site (bind()'s id scheme, so the runner layer finds it). */
+    function undeclaredOutput(site: string, name: string) {
+        const k = `${site}\0${name.toLowerCase()}`;
+        const known = callOutputs.get(k);
+        if (known) return known;
+        const co = sem("CallOutput", siteUses.get(site) ?? site, `${site}/out/${name.toLowerCase()}`, {
+            name,
+            props: { provider: "callee", declared: false },
+        });
+        g.addEdge("DECLARES", site, co, { key: name });
+        callOutputs.set(k, co);
+        return co;
     }
 
     /** An output of a run step: written, if at all, by the opaque command (GITHUB_OUTPUT). Created when referenced. */

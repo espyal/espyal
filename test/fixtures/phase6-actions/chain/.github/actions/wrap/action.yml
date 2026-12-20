@@ -1,0 +1,16 @@
+name: wrap
+description: Benign fixture (never executed). A composite action around the writer.
+inputs:
+  v:
+    description: the value
+outputs:
+  w:
+    description: the writer's output
+    value: ${{ steps.inner.outputs.w }}
+runs:
+  using: composite
+  steps:
+    - id: inner
+      uses: ./.github/actions/writer
+      with:
+        v: ${{ inputs.v }}

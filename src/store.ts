@@ -3,6 +3,7 @@
 import { existsSync, rmSync } from "node:fs";
 import lbug from "@ladybugdb/core";
 import { SHELL_PARSER } from "./bash/version.js";
+import { JS_PARSER } from "./javascript/version.js";
 import type { Graph } from "./graph.js";
 import { META, NODE, NODE_COLUMNS, REL_COLUMNS, RELATIONS, SCHEMA_VERSION, SOURCE } from "./schema.js";
 import type { Source } from "./generate.js";
@@ -78,12 +79,15 @@ export class GraphDb {
             await out.batched(`COPY ${SOURCE} FROM (UNWIND $rows AS r RETURN r.path, r.text)`, sources);
             await out.batched(
                 `COPY ${META} FROM (UNWIND $rows AS r RETURN r.key, r.value)`,
-                Object.entries({ ...meta, schemaVersion: SCHEMA_VERSION, shellParser: SHELL_PARSER }).map(
-                    ([key, value]) => ({
-                        key,
-                        value: String(value),
-                    })
-                )
+                Object.entries({
+                    ...meta,
+                    schemaVersion: SCHEMA_VERSION,
+                    shellParser: SHELL_PARSER,
+                    jsParser: JS_PARSER,
+                }).map(([key, value]) => ({
+                    key,
+                    value: String(value),
+                }))
             );
             for (const rel of RELATIONS) {
                 const rows = g.edges.filter((e) => e.rel === rel);

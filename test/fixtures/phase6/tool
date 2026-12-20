@@ -1,0 +1,4 @@
+#!/usr/bin/env node
+// Extensionless Node.js program (a CLI entry point). Inert fixture.
+const args = process.argv.slice(2);
+console.log(args.join(" "));

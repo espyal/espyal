@@ -15,7 +15,7 @@ import type { EnvRead, ResourceOperation, Segment } from "./interface.js";
 const LANGUAGE = "github-actions";
 /** A piece of written text tagged with the operation (index into the step's list for its file) that wrote it. */
 type Tagged = Segment & { op?: number };
-type Value = { value: string; kind?: FlowKind; op?: number };
+type Value = { value: string; kind?: FlowKind; op?: number; delimited?: true };
 /** One record of an env-file (GITHUB_ENV / GITHUB_OUTPUT / GITHUB_STATE), a GITHUB_PATH line, or a summary. */
 type Rec = {
     name: string | null; // null: a record whose name is not known (any text a dynamic segment brings)
@@ -68,14 +68,17 @@ function lines(segs: Tagged[]): Line[] {
 const isStatic = (l: Segment[]) => l.every((s) => "text" in s);
 const textOf = (l: Segment[]) => l.map((s) => ("text" in s ? s.text : "")).join("");
 const valuesOf = (segs: Tagged[]) => segs.filter((s): s is Value => !("text" in s));
-/** One record without a name per operation that writes dynamic text: it may contain records of any name. */
-const unnamedOf = (segs: Tagged[]): Rec[] =>
-    [...new Set(valuesOf(segs).map((s) => s.op))].map((op) => ({
+/** One record without a name per operation that writes dynamic text: it may contain records of any name. A value
+ * inside a heredoc it cannot close (`delimited`: @actions/core's random delimiter, J4) starts none. */
+const unnamedOf = (segs: Tagged[]): Rec[] => {
+    const open = valuesOf(segs).filter((s) => !s.delimited);
+    return [...new Set(open.map((s) => s.op))].map((op) => ({
         name: null,
-        value: valuesOf(segs).filter((s) => s.op === op),
+        value: open.filter((s) => s.op === op),
         known: false,
         ops: op === undefined ? [] : [op],
     }));
+};
 
 /**
  * Records of an env file (Q1, implementation: FileCommandManager.cs EnvFileKeyValuePairs 353-496). Whichever of `=` and
@@ -137,7 +140,8 @@ export function records(content: Tagged[]): Rec[] {
         // A static line with neither form fails the step (Q1 "Invalid format"); a dynamic one is in the records below.
     }
     out.forEach((r, k) => {
-        if (ls.slice(ends[k] + 1).some((l) => !isStatic(l.segs))) r.later = true;
+        // (A value inside a heredoc it cannot close, `delimited`, brings no record of its own.)
+        if (ls.slice(ends[k] + 1).some((l) => l.segs.some((x) => !("text" in x) && !x.delimited))) r.later = true;
     });
     return [...out, ...unnamedOf(content)];
 }
@@ -148,7 +152,9 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
     const into = new Map<string, EdgeRow[]>();
     for (const e of g.edges) {
         const k = `${e.rel}\0${e.to}`;
-        into.set(k, [...(into.get(k) ?? []), e]);
+        const a = into.get(k);
+        if (a) a.push(e);
+        else into.set(k, [e]);
     }
     const incoming = (id: string, rel: Rel) => into.get(`${rel}\0${id}`) ?? [];
     const loc = (id: string): Loc => {
@@ -167,6 +173,13 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
     const weaken = (e: EdgeRow) =>
         (e.props = JSON.stringify({ ...JSON.parse(e.props ?? "{}"), certainty: "possible" }));
 
+    /** True for a Job with `strategy.matrix` (else undefined: no prop). */
+    const matrixJob = (scope: string) => {
+        if (g.node(scope).type !== "Job") return undefined;
+        const pair = g.out(scope, "DERIVED_FROM")[0]?.to;
+        const job = pair ? v.deref(g.out(pair, "HAS_VALUE")[0]?.to ?? null) : null;
+        return v.get(v.get(job, "strategy")?.value ?? null, "matrix") ? true : undefined;
+    };
     // Steps of every job and composite action, in order.
     const steps = new Map<string, StepInfo>();
     const owned = new Map<string, StepInfo[]>();
@@ -227,7 +240,9 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
                 type: "RunnerResource",
                 file: null,
                 name,
-                props: { kind, scope, symbolic: name === null || undefined, ...more },
+                // Q11: one Job scope stands for every leg of a matrix job (legs never share state): `matrix` says the
+                // scope is that abstraction, not one run.
+                props: { kind, scope, symbolic: name === null || undefined, ...more, matrix: matrixJob(scope) },
             });
             resources.set(id, []);
         }
@@ -308,8 +323,10 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
         (a, b) =>
             cmp(pos(a).owner, pos(b).owner) || pos(a).index - pos(b).index || a.order - b.order || cmp(a.node, b.node)
     );
+    // A JavaScript action's post entry runs at job end (J1): its records are another parse, never the step's.
     const byStep = new Map<string, ResourceOperation[]>();
-    for (const o of runner) byStep.set(o.context.step, [...(byStep.get(o.context.step) ?? []), o]);
+    const group = (o: ResourceOperation) => `${o.context.step}${o.context.stage === "post" ? "\0post" : ""}`;
+    for (const o of runner) byStep.set(group(o), [...(byStep.get(group(o)) ?? []), o]);
     /** The records of the text operations `ks` of `list` wrote, in order. Q6 (implementation: AddPathFileCommand,
      * FileCommandManager.cs 127-158): GITHUB_PATH has one directory per line, no records; Q7 (documented): the summary
      * is free Markdown (one version per operation). */
@@ -332,8 +349,11 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
         return ["GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_STATE"].includes(file) ? records(segs) : [];
     };
     const TRUNCATED = "discarded: a later truncating write (>) in the step replaced the file";
-    for (const [stepId, all] of byStep) {
+    const POST = "written by the action's post entry, which runs at job end (J1): no later step sees it";
+    for (const all of byStep.values()) {
+        const stepId = all[0].context.step;
         const st = steps.get(stepId)!;
+        const post = all[0].context.stage === "post";
         for (const file of [...new Set(all.map((o) => o.path.text!))]) {
             const list = all.filter((o) => o.path.text === file);
             // Q1/Q2 (implementation: ProcessFiles runs after the step, ActionRunner.cs 276-283, and reads the whole
@@ -386,7 +406,7 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
                 if (file === "GITHUB_OUTPUT") {
                     const out = outputs.get(stepId) ?? { co: new Set<string>(), unknown: false };
                     outputs.set(stepId, out);
-                    if (r.name !== null && st.sid !== null) {
+                    if (r.name !== null && st.sid !== null && !post) {
                         // Q5 (documented): the output of a step with an id, `steps.<id>.outputs.<name>`: the last
                         // record of the name (a record overwritten or discarded by `>` never becomes the output).
                         if (alive[i]) {
@@ -396,13 +416,13 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
                         }
                         continue;
                     }
-                    out.unknown ||= r.name === null && !dead;
+                    out.unknown ||= r.name === null && !dead && !post;
                     // Q5 (implementation: ExecutionContext.cs 711-725): a step without an id has no outputs.
                     const res = resource("output", stepId, r.name, key);
                     const id = version(res, op, `${i}`, r, {
                         certainty,
                         dropped: r.name !== null || undefined,
-                        reason: r.name !== null ? "step has no id: its outputs are dropped" : undefined,
+                        reason: post ? POST : r.name !== null ? "step has no id: its outputs are dropped" : undefined,
                         ...gone,
                     });
                     record(r, list, id, file, certainty);
@@ -420,11 +440,16 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
                     reason: blocked
                         ? "NODE_OPTIONS cannot be set through GITHUB_ENV (runner block list)"
                         : kind === "state"
-                          ? `STATE_${r.name ?? "<name>"} is visible only to the same action's pre/post (not modelled)`
-                          : undefined,
+                          ? g.out(stepId, "EXECUTES").length
+                              ? `STATE_${r.name ?? "<name>"} is visible only to the same action's pre/post (not modelled)`
+                              : `STATE_${r.name ?? "<name>"} is visible only to the same action's later stages (its post entry)`
+                          : post
+                            ? POST
+                            : undefined,
                     ...gone,
                 });
                 record(r, list, id, file, certainty);
+                if (post) continue;
                 if (kind === "env" && r.name === null && !dead) push(unnamed, scope, st);
                 // Q2 (documented): from the next step of the job on.
                 if (kind === "env" && r.name !== null && alive[i] && !blocked)
@@ -516,7 +541,8 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
         for (const co of out.co) setProps(co, { opaque: false });
         if (out.unknown)
             for (const e of g.out(stepId, "DECLARES"))
-                if (g.props(e.to).provider === "command") setProps(e.to, { unknownWriters: true });
+                if (g.props(e.to).provider === (g.out(stepId, "EXECUTES").length ? "command" : "callee"))
+                    setProps(e.to, { unknownWriters: true });
     }
 
     // ---- reads ----
@@ -527,9 +553,25 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
         // the process environment; a shell read of one keeps the RunnerVariable it is bound to.
         const runnerBound = (r.boundTo ?? []).some((b) => g.node(b).type === "RunnerVariable");
         if (runnerBound && /^(GITHUB|RUNNER)_/.test(r.name)) continue;
+        // J3 (ActionRunner.cs 249-258): a later stage of an action reads the state its earlier stages saved as STATE_<name>
+        // (case kept, J5): a post entry, the versions its own step's main wrote (state is per step, Q7).
+        if (r.context.stage === "post" && r.name.startsWith("STATE_")) {
+            const res = nodeId("RunnerResource", LANGUAGE, "state", st.id, "", r.name.slice(6));
+            for (const x of resources.get(res) ?? []) {
+                flow(x, r.node, {
+                    kind: r.kind ?? "value",
+                    certainty: "possible",
+                    via: "STATE",
+                    channel: "environment",
+                    ...(r.site ? { call: "enter", site: r.site } : {}),
+                });
+                g.addEdge("READS", r.reader ?? r.node, x, { key: r.name, props: { access: r.node } });
+            }
+        }
         read({
             ...r,
-            index: st.index,
+            // J1: a post entry runs after every step of the job.
+            index: r.context.stage === "post" ? Infinity : st.index,
             st,
             // The runner sets CI only when the environment does not have it (ProcessInvoker.cs 284-289 at
             // b48fb9722f7a73c5ccdc6701d795c34c4158d81f, implementation; Q1 docs: "you can overwrite the value of the CI
@@ -683,19 +725,28 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
             // calling step outermost in its invocation chain.
             type Event = { op: ResourceOperation; chain: string[]; cond: boolean; at: number; always: boolean };
             const events: Event[] = [];
+            // J1 (StepsRunner.cs 71-74): post entries of JavaScript actions run after every step, in reverse order,
+            // under post-if (default always(): `always`, and conditional).
+            const late: Event[][] = [];
             for (const s of list) {
+                const mine: Event[] = [];
+                late.unshift(mine);
+                const add = (op: ResourceOperation, e: Omit<Event, "op">) =>
+                    op.context.stage === "post"
+                        ? mine.push({ op, ...e, cond: true, at: list.length, always: true })
+                        : events.push({ op, ...e });
                 for (const op of own.get(s.id) ?? [])
-                    events.push({ op, chain: chainOf(op), cond: s.cond, at: s.index, always: s.always });
+                    add(op, { chain: chainOf(op), cond: s.cond, at: s.index, always: s.always });
                 for (const t of owned.get(calls.get(s.id) ?? "") ?? [])
                     for (const op of own.get(t.id) ?? [])
-                        events.push({
-                            op,
+                        add(op, {
                             chain: chainOf(op, s.id),
                             cond: s.cond || t.cond,
                             at: s.index,
                             always: s.always || t.always,
                         });
             }
+            events.push(...late.flat());
             // Resource -> the versions that may hold now; id "": the content at job start (made when first seen).
             // `n`: the event that made it (-1: job start); `at`: its job step.
             type Live = { id: string; certainty: string; n: number; at: number };
@@ -1004,14 +1055,36 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
         }
     }
 
-    /** The output `name` of a run step: the CallOutput Phase 2 created for a reference, else a new one. */
+    /** The output `name` of a run step: the CallOutput Phase 2 created for a reference, else a new one. For a step that
+     * calls a JavaScript action (Phase 6), its site CallOutput {provider: callee} (bind(): a declared output, or one
+     * semantics.ts made for a reference to an undeclared one), else a new one in that id scheme (J4: undeclared outputs
+     * are readable, FileCommandManager.cs 328-351). */
     function commandOutput(s: StepInfo, name: string) {
         const lower = name.toLowerCase();
+        const [exec] = g.out(s.id, "EXECUTES");
+        const provider = exec ? "command" : "callee";
         const known = g
             .out(s.id, "DECLARES")
-            .find((e) => g.props(e.to).provider === "command" && g.node(e.to).name?.toLowerCase() === lower);
+            .find((e) => g.props(e.to).provider === provider && g.node(e.to).name?.toLowerCase() === lower);
         if (known) return known.to;
-        const script = g.out(s.id, "EXECUTES")[0].to;
+        if (!exec) {
+            const yaml = g.out(s.id, "DERIVED_FROM")[0].to;
+            const uses = v.get(yaml, "uses")?.value ?? yaml;
+            const id = g.addNode({
+                id: nodeId("CallOutput", LANGUAGE, uses, `${s.id}/out/${lower}`),
+                layer: "semantic",
+                language: LANGUAGE,
+                type: "CallOutput",
+                file: g.node(uses).file,
+                loc: loc(uses),
+                name,
+                props: { provider, declared: false },
+            });
+            g.addEdge("DERIVED_FROM", id, uses);
+            g.addEdge("DECLARES", s.id, id, { key: name });
+            return id;
+        }
+        const script = exec.to;
         const scalar = g.out(script, "DERIVED_FROM")[0].to;
         // The id Phase 2 gives it (semantics.ts commandOutput).
         const id = g.addNode({

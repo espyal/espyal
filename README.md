@@ -10,12 +10,16 @@ context-availability rules; per-invocation bindings of local action and reusable
 data flow (`READS`, `WRITES`, `FLOWS_TO`) through expressions, environments and invocations, with a context-sensitive
 traversal that matches every return to its call. Inline `run:` scripts and repository shell files are parsed with
 sh-syntax (mvdan/sh) into native Bash ASTs with shell semantics, reaching definitions and data flow, bound to the YAML
-environment, `${{ }}` interpolations and the scripts they run (`bash x.sh`, `./x.sh`, `source`). It does not detect
-vulnerabilities yet.
+environment, `${{ }}` interpolations and the scripts they run (`bash x.sh`, `./x.sh`, `source`). Runner state
+(GITHUB_ENV / GITHUB_OUTPUT records, files, artifacts, caches) is modelled as versioned resources. Repository JavaScript
+(`.js`, `.mjs`, `.cjs`, node-shebang scripts) is parsed with @babel/parser into native ASTs with scopes, calls, modules
+and data flow; local JavaScript actions (`runs.using: node*`) and `node f.js` runs from shell scripts are bound to their
+inputs, arguments and environment, and `@actions/core` / `fs` / `process` effects reach the runner model. Nothing
+analysed is executed. It does not detect vulnerabilities yet.
 
 ## Install
 
-Requires Node.js 22 or later.
+Requires Node.js 22.18 or later.
 
 ```sh
 npm install

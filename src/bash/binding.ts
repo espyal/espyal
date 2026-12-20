@@ -12,8 +12,9 @@ import { isFixedRunnerVariable, runnerVariable, RUNNER_VARIABLES, type ShellAnal
 
 export function bindScripts(g: Graph, inline: ShellAnalysis[]) {
     for (const n of [...g.nodes.values()]) {
-        // Of every command's environment, also one whose script is not parsed.
-        if (n.type === "EnvironmentEntry" && isFixedRunnerVariable(n.name!))
+        // Of every command's environment, also one whose script is not parsed (not a JavaScript process's inherited
+        // entry: the runner's value is what it reads).
+        if (n.type === "EnvironmentEntry" && n.language !== "javascript" && isFixedRunnerVariable(n.name!))
             n.props = JSON.stringify({ ...g.props(n.id), ineffective: true });
         if (n.type !== "Interpolation" || n.language !== LANGUAGE) continue;
         const at = g.out(n.id, "DERIVED_FROM")[0].to;

@@ -104,6 +104,21 @@ export async function stats(db: GraphDb, dbPath: string) {
         astNodes: await count(`MATCH (n:${NODE} {layer: 'ast', language: 'bash'}) RETURN count(n) AS n`),
         interpolations: await count(`MATCH (n:${NODE} {type: 'Interpolation'}) RETURN count(n) AS n`),
     };
+    // JavaScript (Phase 6): files with an AST (File CONTAINS Program), too large to parse, with syntax errors.
+    const jsFiles = await db.query(
+        `MATCH (n:${NODE} {layer: 'repository', type: 'File', language: 'javascript'}) RETURN n.props AS p`
+    );
+    const javascript = {
+        files: jsFiles.length,
+        parsed: await count(
+            `MATCH (:${NODE} {layer: 'repository', type: 'File'})-[:CONTAINS]->(r:${NODE} {layer: 'ast', language: 'javascript', type: 'Program'}) RETURN count(r) AS n`
+        ),
+        notParsed: jsFiles.filter((r) => JSON.parse((r.p as string) ?? "{}").notParsed !== undefined).length,
+        syntaxErrors: await count(
+            `MATCH (n:${NODE} {layer: 'diagnostic', language: 'javascript', name: 'JS_SYNTAX'}) RETURN count(DISTINCT n.file) AS n`
+        ),
+        astNodes: await count(`MATCH (n:${NODE} {layer: 'ast', language: 'javascript'}) RETURN count(n) AS n`),
+    };
     // Runner state (Phase 5): resources by kind, versions by content, symbolic / dropped, records by runner file.
     const states = await db.query(`MATCH (n:${NODE} {layer: 'state'}) RETURN n.type AS t, n.props AS p`);
     const records = await db.query(`MATCH ()-[e:WRITES]->() RETURN e.props AS p`);
@@ -143,6 +158,7 @@ export async function stats(db: GraphDb, dbPath: string) {
         expressions,
         flows,
         shell,
+        javascript,
         runner,
         diagnostics: (
             await db.query(

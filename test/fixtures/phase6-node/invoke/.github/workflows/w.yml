@@ -1,0 +1,31 @@
+# Inert fixture (parsed, never executed): run steps that start Node.js programs of the repository.
+on:
+  workflow_dispatch:
+    inputs:
+      v: {}
+      w: {}
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          A: ${{ inputs.v }}
+          W: ${{ inputs.w }}
+        run: |
+          out=$(node scripts/x.js "$A")
+          echo "$out"
+          node scripts/x.js "$W"
+      - run: |
+          export B=exported
+          C=plain
+          D=local node scripts/env.js
+          node scripts/env.js "$B"
+      - env:
+          V: ${{ inputs.v }}
+        run: ./scripts/run.sh "$V"
+      - run: cd sub && node x.js "$S"
+      - run: node x.js "$T"
+      - run: ./tool "$U"
+      - run: python3 tools/gen.py "$X"
+      - run: node -e "console.log(1)" "$X"
+      - run: node scripts/broken.js "$X"

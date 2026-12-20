@@ -1,0 +1,25 @@
+on:
+  workflow_dispatch:
+    inputs:
+      first: {}
+      second: {}
+jobs:
+  io:
+    runs-on: ubuntu-latest
+    steps:
+      - id: a
+        uses: ./.github/actions/echo
+        env:
+          INPUT_V: shadowed
+          INPUT_LOOSE: loose
+        with:
+          v: ${{ inputs.first }}
+          extra: ${{ github.actor }}
+      - id: b
+        uses: ./.github/actions/echo
+        with:
+          v: ${{ inputs.second }}
+      - run: echo "a=${{ steps.a.outputs.x }} b=${{ steps.b.outputs.x }} u=${{ steps.a.outputs.undeclared }}"
+        env:
+          AX: ${{ steps.a.outputs.x }}
+      - run: echo "$POSTED $PRE"

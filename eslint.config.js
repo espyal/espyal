@@ -1,7 +1,8 @@
 import tseslint from "typescript-eslint";
 
 export default tseslint.config(
-    { ignores: ["build/**", "node_modules/**"] },
+    // Fixtures are analysed input (some deliberately invalid), not project code.
+    { ignores: ["build/**", "node_modules/**", "test/fixtures/**"] },
     {
         files: ["src/**/*.ts", "test/**/*.ts"],
         extends: [...tseslint.configs.recommended],

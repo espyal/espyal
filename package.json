@@ -21,11 +21,12 @@
     "author": "Shriyans Sudhi",
     "license": "MIT",
     "engines": {
-        "node": ">=22"
+        "node": ">=22.18.0"
     },
     "dependencies": {
         "@actions/expressions": "0.3.62",
         "@actions/workflow-parser": "0.3.62",
+        "@babel/parser": "8.0.4",
         "@ladybugdb/core": "0.21.2",
         "commander": "14.0.0",
         "sh-syntax": "0.8.7",

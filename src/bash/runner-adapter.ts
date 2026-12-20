@@ -21,14 +21,34 @@ const BASES: Record<string, PathRef["base"]> = {
     HOME: "home",
 };
 
-export function runnerOperations(g: Graph, analyses: ShellAnalysis[]): { ops: ResourceOperation[]; reads: EnvRead[] } {
+/** A command that runs a program of another language (`node f.js`), in one invocation chain of the code it is in. */
+export type ShellSite = {
+    context: ExecContext;
+    sites: string[]; // the commands that start the program, outermost first, ending with the command itself
+    dir: string; // the directory the command runs in: workspace-relative, absolute after `cd /x`, "?" when unknown
+    conditional: boolean; // the command runs only on some paths (or after a top-level exit)
+    key: number[]; // its execution-order key among the step's operations (the program's operations extend it)
+};
+/** An operation with its execution-order key (ordered with the Bash operations of its step). */
+export type Keyed = ResourceOperation & { key: number[] };
+/** Operations and reads of programs run by Bash commands or by the runner itself (JavaScript, Phase 6), given the
+ * invocation chains of any command (`at`). */
+export type MoreOperations = (at: (command: string) => ShellSite[]) => { ops: Keyed[]; reads: EnvRead[] };
+
+export function runnerOperations(
+    g: Graph,
+    analyses: ShellAnalysis[],
+    more?: MoreOperations
+): { ops: ResourceOperation[]; reads: EnvRead[] } {
     const parent = new Map<string, EdgeRow>(); // bash AST node -> the SON edge into it
     const into = new Map<string, EdgeRow[]>();
     const spliced = new Map<string, number>(); // AST node -> number of `${{ }}` placeholders in it
     for (const e of g.edges) {
         if (e.rel === "SON" && g.node(e.to).language === LANGUAGE) parent.set(e.to, e);
         const k = `${e.rel}\0${e.to}`;
-        into.set(k, [...(into.get(k) ?? []), e]);
+        const a = into.get(k);
+        if (a) a.push(e);
+        else into.set(k, [e]);
     }
     for (const n of g.nodes.values())
         if (n.type === "Interpolation" && n.language === LANGUAGE) {
@@ -371,6 +391,23 @@ export function runnerOperations(g: Graph, analyses: ShellAnalysis[]): { ops: Re
             });
         }
     }
+    /** Where command `cmd` runs, per invocation chain of its code (a program it starts inherits these). */
+    const at = (cmd: string): ShellSite[] => {
+        const a = owners.get(cmd);
+        if (!a) return [];
+        return chains(a.owner).map((c) => {
+            const sites = [...c.sites, cmd].map((s) => ({ ...climb(ast(s)), id: s }));
+            return {
+                context: contextOf(c.script),
+                sites: [...c.sites, cmd],
+                dir: c.merged ? (c.start === "?" ? "?" : startAt(c.start!, cmd)) : startAt(startOf(c), cmd),
+                conditional: !!c.merged || sites.some((s) => s.conditional || after(s.root, ast(s.id))),
+                key: [...(c.merged ? [LAST] : []), ...sites.map((s) => (s.fn ? LAST : g.node(s.id).endOffset!))],
+            };
+        });
+    };
+    const extra = more?.(at) ?? { ops: [], reads: [] };
+    raw.push(...extra.ops);
     // Execution order within each step: by the invoking commands' positions, then the operation's.
     const cmp = (a: number[], b: number[]) => {
         for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i] - b[i];
@@ -411,5 +448,5 @@ export function runnerOperations(g: Graph, analyses: ShellAnalysis[]): { ops: Re
             });
         }
     }
-    return { ops, reads };
+    return { ops, reads: [...reads, ...extra.reads] };
 }

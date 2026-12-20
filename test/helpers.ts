@@ -47,6 +47,51 @@ const SHELL_PARTS = [
     "BraceExp",
 ];
 const SHELL_ARITH = ["BinaryArithm", "UnaryArithm", "ParenArithm"];
+const JS_EXPRESSIONS = [
+    "Identifier",
+    "TemplateLiteral",
+    "BinaryExpression",
+    "LogicalExpression",
+    "ConditionalExpression",
+    "UnaryExpression",
+    "UpdateExpression",
+    "AssignmentExpression",
+    "SequenceExpression",
+    "AwaitExpression",
+    "ObjectExpression",
+    "ArrayExpression",
+    "MemberExpression",
+    "OptionalMemberExpression",
+    "CallExpression",
+    "OptionalCallExpression",
+    "NewExpression",
+    "TaggedTemplateExpression",
+    "ImportExpression",
+    "VariableDeclarator",
+    "ImportSpecifier",
+    "ImportDefaultSpecifier",
+    "ImportNamespaceSpecifier",
+].map((t) => `ast:${t}`);
+const JS_FROM = [
+    ...JS_EXPRESSIONS,
+    ...["StringLiteral", "NumericLiteral", "BooleanLiteral", "NullLiteral", "RegExpLiteral", "BigIntLiteral"].map(
+        (t) => `ast:${t}`
+    ),
+    ...["FunctionExpression", "ArrowFunctionExpression", "FunctionDeclaration", "ObjectMethod"].map((t) => `ast:${t}`),
+    ...["ClassExpression", "ClassDeclaration", "ThisExpression", "MetaProperty", "YieldExpression", "Super"].map(
+        (t) => `ast:${t}`
+    ),
+    ...["Parameter", "Variable", "Export"].map((t) => `semantic:${t}`),
+    "synthetic:Global",
+    "reference:UnresolvedReference",
+    "reference:ExternalReference",
+];
+const JS_TO = [...JS_EXPRESSIONS, ...["Parameter", "Variable", "Export", "OpaqueCall"].map((t) => `semantic:${t}`)];
+const JS_NODE_FROM = [
+    ...["ProcessArgument", "EnvironmentEntry", "StandardStream", "FileRead"].map((t) => `semantic:${t}`),
+    "repository:File",
+];
+const JS_NODE_TO = ["StandardStream", "FileWrite", "FileRead", "ChildProcess"].map((t) => `semantic:${t}`);
 /** Every (from layer:type -> to layer:type) a FLOWS_TO edge may connect. */
 export const ALLOWED = [
     // expression AST and expression results
@@ -125,4 +170,20 @@ export const ALLOWED = [
     // Phase 5 part B: files (a write into its version, an append's earlier content into it, a version into a FileRead)
     "state:ResourceVersion -> state:ResourceVersion",
     "state:ResourceVersion -> semantic:FileRead",
+    // Phase 6 JavaScript: operands into operations, definitions into reads, arguments / returns, modules, boundaries
+    ...JS_FROM.flatMap((a) => JS_TO.map((b) => `${a} -> ${b}`)),
+    // Phase 6 Node.js models: process inputs into reads, values into streams, files and child processes, JSON data
+    ...JS_NODE_FROM.flatMap((a) => JS_TO.map((b) => `${a} -> ${b}`)),
+    ...JS_FROM.flatMap((a) => JS_NODE_TO.map((b) => `${a} -> ${b}`)),
+    ...["semantic:StandardStream", "semantic:FileRead"].map((a) => `${a} -> semantic:StandardStream`),
+    // Phase 6 Bash -> JavaScript: words into argv, the environment and stdin into the program, its stdout back
+    "ast:Word -> semantic:ProcessArgument",
+    "semantic:StandardStream -> semantic:FileWrite",
+    // Phase 6 JavaScript actions: inputs and undeclared `with:` keys into INPUT_ entries, written text into runner-file
+    // records (versions, step outputs), the event payload into reads of it
+    "semantic:Input -> semantic:EnvironmentEntry",
+    "semantic:Argument -> semantic:EnvironmentEntry",
+    ...JS_FROM.flatMap((a) => ["state:ResourceVersion", "semantic:CallOutput"].map((b) => `${a} -> ${b}`)),
+    ...JS_FROM.map((a) => `${a} -> semantic:EnvironmentEntry`), // core.exportVariable: the process's own environment
+    ...[...JS_TO, "semantic:FileRead"].map((b) => `synthetic:ContextProperty -> ${b}`),
 ];

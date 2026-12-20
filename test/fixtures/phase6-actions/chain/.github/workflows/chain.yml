@@ -1,0 +1,47 @@
+on: issues
+jobs:
+  chain:
+    runs-on: ubuntu-latest
+    env:
+      TITLE: ${{ github.event.issue.title }}
+    steps:
+      - run: node scripts/args.js "$TITLE"
+      - run: node scripts/initial.js
+      - run: echo "$TITLE" > data.txt
+      - id: read
+        run: node scripts/read.js
+      - run: node scripts/write.js
+      - run: cat out.txt
+      - id: order
+        run: |
+          echo "a=1" >> "$GITHUB_OUTPUT"
+          node scripts/part.js
+          echo "c=3" >> "$GITHUB_OUTPUT"
+          echo "multi<<EOF" >> "$GITHUB_OUTPUT"
+          node scripts/body.js
+          echo "EOF" >> "$GITHUB_OUTPUT"
+      - run: echo "${{ steps.order.outputs.b }} ${{ steps.order.outputs.multi }} ${{ steps.read.outputs.data }}"
+      - run: cd sub && node w.js
+      - run: cat sub/rel.txt rel.txt
+      - run: ./scripts/run.sh
+      - run: echo more >> nested.txt
+      - run: cat nested.txt
+      - id: wrap
+        uses: ./.github/actions/wrap
+        env:
+          CALLER_ENV: ${{ github.event.issue.body }}
+        with:
+          v: ${{ github.event.issue.user.login }}
+      - run: cat wrapped.txt && echo "${{ steps.wrap.outputs.w }}"
+  other:
+    runs-on: ubuntu-latest
+    steps:
+      - run: cat out.txt wrapped.txt
+      - run: node scripts/read.js
+  legs:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [a, b]
+    steps:
+      - run: node scripts/write.js

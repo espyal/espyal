@@ -1,0 +1,5 @@
+name: exporter
+description: Benign fixture (never executed). Exports a value to later steps.
+runs:
+  using: node24
+  main: index.js

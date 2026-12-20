@@ -67,15 +67,18 @@ export class FlowGraph {
     private readonly owner = new Map<string, string>(); // Expression -> owner (HAS_EXPRESSION)
     private readonly holders = new Set<string>(); // nodes with expressions in their value (HAS_EXPRESSION sources)
     private readonly declaredBy = new Map<string, string>(); // declaration -> its declaring element (DECLARES)
-    private readonly callee = new Map<string, string[]>(); // invocation site -> CALLS_ACTION / _WORKFLOW / _SCRIPT targets
+    private readonly callee = new Map<string, string[]>(); // invocation site -> CALLS_ACTION / _WORKFLOW / _SCRIPT / CALLS targets
     private readonly bound = new Map<string, string[]>(); // Argument -> BINDS_INPUT targets
+    private readonly parts = new Map<string, string[]>(); // DECLARES / EXECUTES / CONTAINS targets (what an element runs)
+    private readonly imports = new Map<string, string[]>(); // JavaScript import site -> IMPORTS target
+    private byFile: Map<string, FlowNode[]> | null = null; // JavaScript writers and import sites per file (lazy)
 
     constructor(
         nodes: FlowNode[],
         flows: FlowEdge[],
         refersTo: { from: string; to: string; props: Record<string, unknown> }[],
         hasExpression: { from: string; to: string }[],
-        links: { rel: string; from: string; to: string }[] = [] // DECLARES, CALLS_*, BINDS_INPUT
+        links: { rel: string; from: string; to: string }[] = [] // DECLARES, CALLS_*, CALLS, BINDS_INPUT
     ) {
         for (const n of nodes) this.nodes.set(n.id, n);
         // Sorted adjacency: the same graph always gives the same paths (one key per edge, not per comparison).
@@ -94,7 +97,11 @@ export class FlowGraph {
             this.holders.add(h.from);
         }
         for (const l of links)
-            if (l.rel === "DECLARES") this.declaredBy.set(l.to, l.from);
+            if (l.rel === "DECLARES") {
+                this.declaredBy.set(l.to, l.from);
+                push(this.parts, l.from, l.to);
+            } else if (l.rel === "EXECUTES" || l.rel === "CONTAINS") push(this.parts, l.from, l.to);
+            else if (l.rel === "IMPORTS") push(this.imports, l.from, l.to);
             else if (l.rel === "BINDS_INPUT") push(this.bound, l.from, l.to);
             else push(this.callee, l.from, l.to);
     }
@@ -173,6 +180,11 @@ export class FlowGraph {
             queue.push(k);
         }
         const incomplete: TraceResult["incomplete"] = [];
+        // A JavaScript call site (a frame pushed by entering a JavaScript function).
+        const jsFrame = (site: string | undefined) => {
+            const n = site === undefined ? undefined : this.nodes.get(site);
+            return n?.language === "javascript" && n.layer === "ast";
+        };
         const bounded = new Map<string, string>(); // state key -> the bound that stopped it
         const ends = new Map<string, string>(); // end node -> state key (first = shortest)
         for (let qi = 0; qi < queue.length; qi++) {
@@ -212,11 +224,23 @@ export class FlowGraph {
                     stack = [...stack, ...chain];
                 } else if (call !== undefined) {
                     // The innermost sites of the call string must be the chain's (fewer when the path started inside).
-                    const n = Math.min(stack.length, chain.length);
-                    if (stack.slice(-n).some((x, i) => x !== chain[chain.length - n + i])) continue; // another invocation's binding: not on this path
+                    // A JavaScript return with no JavaScript frame on top (the path started in the function's body,
+                    // or came there through a module variable): its caller is not known, as with an empty string.
+                    // Leaving (or, backward, entering) a process at a step / command site: the JavaScript calls inside
+                    // that process on the path end with it (a runner record written in a function, the program's stdout
+                    // written in a callback): their frames are dropped first.
+                    if (!chain.some((x) => jsFrame(x)))
+                        while (stack.length && jsFrame(stack.at(-1))) stack = stack.slice(0, -1);
+                    const lost = !jsFrame(stack.at(-1)) && chain.every((x) => jsFrame(x));
+                    const n = lost ? 0 : Math.min(stack.length, chain.length);
+                    if (n && stack.slice(-n).some((x, i) => x !== chain[chain.length - n + i])) continue; // another invocation's binding: not on this path
                     unknownCaller = n < chain.length;
                     stack = stack.slice(0, stack.length - n);
                 }
+                // Arriving at a JavaScript module variable (one per process): the JavaScript calls on the path are
+                // left (their frames dropped); invocations of the process itself (steps, commands) stay.
+                if (e.props.hub && this.nodes.get(forward ? e.to : e.from)?.type === "Variable")
+                    while (stack.length && jsFrame(stack.at(-1))) stack = stack.slice(0, -1);
                 moves++;
                 if (st.depth >= maxDepth) {
                     stop(`depth bound ${maxDepth} reached`);
@@ -236,7 +260,12 @@ export class FlowGraph {
             // Where the value stops in this context (a bound reached is an end too, reported as such). Backward, an
             // input reached without a caller is an origin even when defaults or known callers also flow into it: a
             // dispatcher, or a caller outside the repository, may supply it.
-            const origin = !forward && !targets && !st.stack.length && this.nodes.get(st.node)!.type === "Input";
+            // A JavaScript value whose inflows only select it (a file read's path, I2) has its own origin too (the file's
+            // content): an end, while the trace also follows the selector.
+            const origin =
+                !forward &&
+                !targets &&
+                ((!st.stack.length && this.nodes.get(st.node)!.type === "Input") || this.selectedOnly(st.node));
             if ((!moves || origin) && !targets && !ends.has(st.node)) ends.set(st.node, k);
         }
 
@@ -282,6 +311,17 @@ export class FlowGraph {
         };
     }
 
+    /** A JavaScript value with an origin of its own even when values flow in: a FileRead whose inflows only select
+     * the file (its path: the content comes from the file, I2), and the environment read by computed name or as a
+     * whole (`@`: bound inputs reach it, B16, but it holds every other variable too). */
+    private selectedOnly(id: string): boolean {
+        const n = this.nodes.get(id)!;
+        if (n.language !== "javascript") return false;
+        if (n.type === "EnvironmentEntry" && n.name === "@") return true;
+        const ins = this.in.get(id);
+        return n.type === "FileRead" && !!ins?.length && ins.every((e) => e.props.kind === "selector");
+    }
+
     private targets(site: string | undefined): FlowNode[] {
         return (this.callee.get(site ?? "") ?? []).map((t) => this.nodes.get(t)!);
     }
@@ -302,6 +342,10 @@ export class FlowGraph {
     boundary(id: string, direction: "forward" | "backward"): Boundary {
         const n = this.nodes.get(id)!;
         const p = n.props;
+        if (n.language === "javascript") {
+            const b = this.javascript(n, direction);
+            if (b) return b;
+        }
         if (direction === "forward") {
             const outs = this.out.get(id)?.length ?? 0;
             if (n.type === "Script")
@@ -364,6 +408,18 @@ export class FlowGraph {
                 };
             const def =
                 n.type === "Input" || n.type === "Output" ? this.nodes.get(this.declaredBy.get(id) ?? "") : undefined;
+            // Phase 6: a JavaScript action whose entry module is analysed (binding.ts `program`) reads INPUT_<NAME>.
+            // Reads by computed name are bound (binding.ts, B16); code the program runs that is not analysed may read it.
+            if (def?.type === "Action" && def.props.program === "analysed" && n.type === "Input")
+                return def.props.unanalysed
+                    ? {
+                          kind: "unanalysed-reader",
+                          detail: `input ${n.name} of a ${String(def.props.using)} action: its analysed modules read no INPUT_ variable of this name, but code the program runs that is not analysed may (${(def.props.unanalysed as string[]).join(", ")})`,
+                      }
+                    : {
+                          kind: "unused",
+                          detail: `input ${n.name} of a ${String(def.props.using)} action: its analysed program reads no INPUT_ variable of this name, by name or computed`,
+                      };
             if (def?.type === "Action" && def.props.using !== "composite")
                 return {
                     kind: "action-program",
@@ -399,6 +455,8 @@ export class FlowGraph {
         switch (n.type) {
             case "Script":
                 return { kind: "constant", detail: "command text without expressions" };
+            case "File":
+                return { kind: "file-content", detail: `repository file ${n.name}: ${String(p.notParsed ?? "data")}` };
             case "Literal":
                 return { kind: "constant", detail: `literal ${n.value ?? "null"}` };
             case "FunctionCall":
@@ -417,13 +475,27 @@ export class FlowGraph {
                 return { kind: "external", detail: `configuration variable ${n.name}` };
             case "ExternalReference":
                 return { kind: "external", detail: `output ${n.name} of external ${String(p.of)}` };
-            case "CallOutput":
-                return p.provider === "command"
-                    ? {
-                          kind: "opaque-command",
-                          detail: `output ${n.name} written, if at all, by an opaque command (GITHUB_OUTPUT)`,
-                      }
-                    : { kind: "unbound", detail: `output ${n.name}: no value bound` };
+            case "CallOutput": {
+                if (p.opaque !== false) {
+                    return p.provider === "command"
+                        ? {
+                              kind: "opaque-command",
+                              detail: `output ${n.name} written, if at all, by an opaque command (GITHUB_OUTPUT)`,
+                          }
+                        : { kind: "unbound", detail: `output ${n.name}: no value bound` };
+                }
+                // B12: literal record text is the value only when nothing else in the step may write a later record.
+                const others = this.otherWriters(n);
+                if (others.length)
+                    return {
+                        kind: "possible-writer",
+                        detail: `output ${n.name}: written as literal text by the analysed program, but the step also runs code that may write it (GITHUB_OUTPUT): ${others.join(", ")}`,
+                    };
+                return {
+                    kind: "constant",
+                    detail: `output ${n.name}: written as literal text by the analysed program (GITHUB_OUTPUT)`,
+                };
+            }
             case "Input":
                 return {
                     kind: "caller",
@@ -436,6 +508,12 @@ export class FlowGraph {
                 };
         }
         const def = this.nodes.get(this.declaredBy.get(id) ?? "");
+        // Phase 6: the analysed program writes the step's output itself (GITHUB_OUTPUT records into its CallOutput).
+        if (n.type === "Output" && def?.type === "Action" && def.props.program === "analysed")
+            return {
+                kind: "declared-output",
+                detail: `output ${n.name} of a ${String(def.props.using)} action: a declaration; its analysed program writes the value (GITHUB_OUTPUT)`,
+            };
         if (n.type === "Output" && def?.type === "Action" && def.props.using !== "composite")
             return {
                 kind: "action-program",
@@ -452,6 +530,251 @@ export class FlowGraph {
                 detail: `${n.type} ${JSON.stringify(n.name ?? n.value ?? "")} has a literal value`,
             };
         return { kind: "origin", detail: `no incoming flow into this ${n.type}` };
+    }
+
+    /** JavaScript nodes (Phase 6): where a value stops or comes from, when the generic explanation would not say. */
+    private javascript(n: FlowNode, direction: "forward" | "backward"): Boundary | null {
+        const p = n.props;
+        const callees = () => this.targets(n.id);
+        if (direction === "forward") {
+            if (this.out.get(n.id)?.length) return null;
+            switch (n.type) {
+                case "OpaqueCall":
+                    return { kind: "unknown-call", detail: `argument of ${String(p.callee)}: ${String(p.reason)}` };
+                case "StandardStream":
+                    return {
+                        kind: "log",
+                        detail: `${String(p.stream)} of the process running ${n.file} (the job log, where no analysed invoker captures it)`,
+                    };
+                case "FileWrite":
+                    return {
+                        kind: "file-write",
+                        detail: `written by ${String(p.api)} to file ${n.name ?? "(computed path)"}`,
+                    };
+                case "FileRead":
+                    return { kind: "file-path", detail: `selects the file ${String(p.api)} reads` };
+                case "ChildProcess":
+                    return {
+                        kind: "child-process",
+                        detail: `given to the child process of ${String(p.api)} (its command is not parsed${p.shell ? "; run by a shell" : ""})`,
+                    };
+                case "Export":
+                    return {
+                        kind: "unimported-export",
+                        detail: `export ${n.name} is not imported by an analysed module`,
+                    };
+                case "Parameter":
+                    return { kind: "unread-parameter", detail: `parameter ${n.name ?? "(pattern)"} is not read` };
+                case "VariableDeclarator":
+                case "AssignmentExpression":
+                case "UpdateExpression":
+                case "ImportSpecifier":
+                case "ImportDefaultSpecifier":
+                case "ImportNamespaceSpecifier":
+                case "Variable":
+                    return { kind: "unread-definition", detail: `${n.type}: the value is not read by later code` };
+            }
+            if (n.type === "Identifier" && !this.refs.has(n.id))
+                return { kind: "unread-definition", detail: `binding ${n.name}: the value is not read by later code` };
+            return {
+                kind: "discarded",
+                detail: `${n.type}${n.name ? ` ${n.name}` : ""}: not used further (a condition, callee, statement result or value without modelled consumer)`,
+            };
+        }
+        if (this.in.get(n.id)?.length && !this.selectedOnly(n.id)) return null;
+        switch (n.type) {
+            case "ProcessArgument":
+                if (p.index === "0") return { kind: "platform", detail: "argv[0]: the path of the node executable" };
+                if (p.index === "1")
+                    return { kind: "platform", detail: "argv[1]: the absolute path of the entry script" };
+                if (p.actionArgv)
+                    return {
+                        kind: "no-arguments",
+                        detail: `${n.name} of ${n.file}: the runner starts a JavaScript action as \`node <entry>\`, with no further arguments`,
+                    };
+                return {
+                    kind: "caller",
+                    detail: `${n.name} of the process running ${n.file}: no analysed invocation binds it`,
+                };
+            case "EnvironmentEntry":
+                return n.name === "@"
+                    ? {
+                          kind: "dynamic",
+                          detail: `the environment of the process running ${n.file}, read with a computed name or as a whole (not bound by name)`,
+                      }
+                    : {
+                          kind: "caller",
+                          detail: `${n.name}: inherited environment of the process running ${n.file}, not bound by an analysed invocation`,
+                      };
+            case "StandardStream":
+                return {
+                    kind: "stdin",
+                    detail: `${String(p.stream)} of the process running ${n.file}, with no modelled input`,
+                };
+            case "FileRead":
+                return {
+                    kind: "file-content",
+                    detail: `content read by ${String(p.api)} from file ${n.name ?? "(computed path)"}`,
+                };
+            case "File":
+                return {
+                    kind: "file-content",
+                    detail: `repository file ${n.name}: ${String(p.parseError ? `syntax error: ${String(p.parseError)}` : (p.notParsed ?? "not parsed"))}`,
+                };
+            case "Global":
+                return { kind: "global", detail: `${n.name}: Node.js global (its members are not modelled yet)` };
+            case "UnresolvedReference":
+                return { kind: "unresolved", detail: String(p.reason) };
+            case "ExternalReference": {
+                const k = this.runtime(n);
+                if (k) return k;
+                return { kind: "external", detail: `${String(p.of)} ${n.name} (outside the repository; not analysed)` };
+            }
+            case "Parameter":
+                return { kind: "caller", detail: `parameter ${n.name ?? "(pattern)"}: no analysed call binds it` };
+            case "Variable":
+                return p.kind === "arguments"
+                    ? { kind: "caller", detail: "arguments: no analysed call binds it" }
+                    : { kind: "origin", detail: `variable ${n.name}` };
+            case "Export":
+                return { kind: "unbound-export", detail: `export ${n.name}: no value assigned` };
+            case "ThisExpression":
+                return { kind: "this", detail: "the receiver (`this`) is not modelled" };
+            case "MetaProperty":
+            case "Super":
+                return { kind: "platform", detail: `${n.type} (provided by the runtime)` };
+            case "CallExpression":
+            case "OptionalCallExpression":
+            case "NewExpression":
+            case "TaggedTemplateExpression": {
+                const ts = callees();
+                // A modelled Node.js API first: its callbacks are Functions too.
+                const api = ts.find((t) => t.type === "ExternalReference");
+                const rt = api ? this.runtime(api) : null;
+                if (rt) return rt;
+                const fn = ts.find((t) => t.type === "Function");
+                if (fn)
+                    return n.type === "NewExpression"
+                        ? {
+                              kind: "new-object",
+                              detail: `object constructed by ${fn.name ?? "a constructor"} (\`this\` is not modelled)`,
+                          }
+                        : { kind: "no-return", detail: `${fn.name ?? "the function"} returns no value (undefined)` };
+                const t = ts[0];
+                return {
+                    kind: "unknown-call",
+                    detail: t
+                        ? `result of ${t.name ?? "an unresolved callee"}: ${String(t.props.reason ?? "external API without a model")}`
+                        : "result of a call without explanation",
+                };
+            }
+            case "ImportSpecifier":
+            case "ImportDefaultSpecifier":
+            case "ImportNamespaceSpecifier":
+                return {
+                    kind: "unresolved-import",
+                    detail: `${n.name ?? "an imported name"}: not exported by the imported module`,
+                };
+            case "CatchClause":
+                return { kind: "exception", detail: "caught exception (thrown by code not tracked)" };
+            case "YieldExpression":
+                return {
+                    kind: "generator-input",
+                    detail: "the value the generator's consumer passes to next() (not tracked)",
+                };
+        }
+        if (n.type === "Identifier" && this.refs.has(n.id)) {
+            const r = this.refs.get(n.id)![0];
+            if (r.resolution === "dynamic") return { kind: "dynamic", detail: String(r.reason) };
+            return {
+                kind: "undefined",
+                detail: `${n.name}: no definition reaches this read (undefined, or assigned where not tracked)`,
+            };
+        }
+        if (n.type === "Identifier" && this.nodes.get(n.id)) {
+            // A binding written by a for-in/of head, a catch clause or a destructuring default without a value.
+            return { kind: "origin", detail: `binding ${n.name} without an incoming value` };
+        }
+        if (/Literal$/.test(n.type) || n.type === "TemplateElement")
+            return { kind: "constant", detail: `literal ${n.value ?? n.name ?? n.type}` };
+        if (/Function|Class|ObjectMethod/.test(n.type)) return { kind: "function", detail: `a ${n.type} value` };
+        return null;
+    }
+
+    /** What else in the step declaring CallOutput `co` may write GITHUB_OUTPUT records Espyal cannot see (B12): a
+     * record of unknown name, a command not analysed (external program, other language, unresolved or unparsed
+     * script, eval, dynamic command), a write to a computed path, a JavaScript child process. Every command of the step
+     * counts, wherever it runs relative to the literal record (shortcut: no ordering against the record's write). */
+    private otherWriters(co: FlowNode): string[] {
+        const out = new Set<string>();
+        if (co.props.unknownWriters) out.add("a record whose name is not static");
+        const at = (n: FlowNode, what: string) => `${what} (${n.file}:${n.line ?? "?"})`;
+        const step = this.declaredBy.get(co.id) ?? "";
+        const seen = new Set([step]);
+        const queue = [step];
+        const files: string[] = [];
+        const index = this.writersByFile();
+        while (queue.length) {
+            const n = this.nodes.get(queue.pop()!);
+            if (!n) continue;
+            if (n.language === "javascript" && (n.type === "File" || n.type === "Module")) {
+                if (!files.includes(n.file!)) files.push(n.file!);
+                continue;
+            }
+            // A shell file run or sourced by the step: its process (the file's top level).
+            if (n.type === "File" && n.layer === "repository")
+                for (const x of index.get(n.file!) ?? [])
+                    if (x.type === "ShellProcess" && !seen.has(x.id)) queue.push((seen.add(x.id), x.id));
+            if (n.type === "ShellCommand" && UNANALYSED.has(this.commandEnd(n, "").kind))
+                out.add(at(n, n.name ?? "a dynamic command"));
+            if (n.type === "ShellCommand" && n.props.preload)
+                out.add(at(n, `modules node preloads (${(n.props.preload as string[]).join(", ")})`));
+            if (n.type === "FileWrite" && n.language === "bash" && !n.props.path && !n.props.target)
+                out.add(at(n, "a write to a computed path"));
+            for (const t of [...(this.parts.get(n.id) ?? []), ...(this.callee.get(n.id) ?? [])])
+                if (!seen.has(t)) queue.push((seen.add(t), t));
+        }
+        // The modules the program loads (its local import closure).
+        for (let i = 0; i < files.length; i++)
+            for (const x of index.get(files[i]) ?? []) {
+                if (x.language !== "javascript") continue;
+                if (x.type === "ChildProcess") out.add(at(x, `child process of ${String(x.props.api)}`));
+                else if (x.type === "FileWrite" && x.props.base === "unknown")
+                    out.add(at(x, `${String(x.props.api)} to a computed path`));
+                for (const t of this.imports.get(x.id) ?? []) {
+                    const m = this.nodes.get(t)!;
+                    if (m.type === "Module" && !files.includes(m.file!)) files.push(m.file!);
+                }
+            }
+        return [...out].sort();
+    }
+
+    /** Per repository file: its shell file processes, JavaScript child processes, file writes and import sites. */
+    private writersByFile(): Map<string, FlowNode[]> {
+        if (!this.byFile) {
+            this.byFile = new Map();
+            for (const n of this.nodes.values())
+                if (
+                    (n.type === "ShellProcess" && n.language === "bash") ||
+                    (n.language === "javascript" &&
+                        (n.type === "ChildProcess" || n.type === "FileWrite" || this.imports.has(n.id)))
+                )
+                    push(this.byFile, n.file!, n);
+        }
+        return this.byFile;
+    }
+
+    /** Node.js APIs whose values come from the machine, the process or a child process (node-models.ts): no inflow. */
+    private runtime(t: FlowNode): Boundary | null {
+        const p = t.props;
+        const spec = String(p.specifier ?? "").replace(/^node:/, "");
+        if (p.of === "module" && spec === "os")
+            return { kind: "platform", detail: `${t.name}: a fact about the machine (Node.js os module)` };
+        if (p.of === "module" && (spec === "child_process" || spec === "@actions/exec"))
+            return { kind: "child-process", detail: `output of the child process of ${t.name} (not analysed)` };
+        if (p.of === "global" && p.name === "process" && p.member === "cwd")
+            return { kind: "working-directory", detail: "process.cwd(): the working directory of the process" };
+        return null;
     }
 
     /** Where a value written to runner-managed state stops (no step reads this version), or where one read from it
@@ -592,12 +915,38 @@ export class FlowGraph {
         const target = this.target(c.id);
         if (p.evaluates) return { kind: "eval", detail: `${what} ${name}: evaluated as shell code` };
         const unresolved = target?.type === "UnresolvedReference" ? String(target.props.reason) : null;
-        if (unresolved !== null && p.kind !== "interpreter")
+        // `node f.js` and node-shebang files run JavaScript, which Phase 6 analyses (bound as a program).
+        const node = p.kind === "interpreter" && ["node", "nodejs"].includes(String(p.language));
+        if (unresolved !== null && (p.kind !== "interpreter" || node))
             return { kind: "unresolved-script", detail: `${what} ${name}: ${unresolved}` };
+        // A JavaScript source of the repository (the JS frontend's File, with its module-system decision).
+        const js = target?.type === "File" && target.language === "javascript" && "sourceType" in target.props;
+        if (js && (node || p.kind === "script")) {
+            const tp = target!.props;
+            if (tp.parseError)
+                return { kind: "unparsed-script", detail: `${what} ${name}: ${target!.name} has a syntax error` };
+            if (tp.notParsed)
+                return {
+                    kind: "unparsed-script",
+                    detail: `${what} ${name}: ${target!.name} is not parsed (${String(tp.notParsed)})`,
+                };
+            // I4: modules node preloads (--require / --import) run in the same process but are not bound.
+            if (p.preload)
+                return {
+                    kind: "unanalysed-preload",
+                    detail: `${what} ${name}: not read by ${target!.name}; the modules node preloads into its process (${(p.preload as string[]).join(", ")}) are not analysed with it`,
+                };
+            return { kind: "unread-argument", detail: `${what} ${name}: not read by ${target!.name}` };
+        }
         switch (p.kind) {
             case "external":
                 return { kind: "external-command", detail: `${what} ${name} (an external program, not analysed)` };
             case "interpreter":
+                if (p.code)
+                    return {
+                        kind: "unsupported-language",
+                        detail: `${what} ${name}: ${String(p.code)} is not analysed`,
+                    };
                 return {
                     kind: "unsupported-language",
                     detail: `${what} ${name}: ${String(p.language)} code ${target ? (unresolved === null ? `in repository file ${target.name}` : `in ${String(p.path)} (${unresolved})`) : "(inline or from stdin)"} is not analysed`,
@@ -628,6 +977,26 @@ function push<T>(m: Map<string, T[]>, k: string, x: T) {
     if (a) a.push(x);
     else m.set(k, [x]);
 }
-const LINKS = ["DECLARES", "CALLS_ACTION", "CALLS_WORKFLOW", "CALLS_SCRIPT", "BINDS_INPUT"];
+const LINKS = [
+    "DECLARES",
+    "CALLS_ACTION",
+    "CALLS_WORKFLOW",
+    "CALLS_SCRIPT",
+    "BINDS_INPUT",
+    "CALLS",
+    "EXECUTES",
+    "CONTAINS",
+    "IMPORTS",
+];
+/** Command ends (commandEnd) of code Espyal does not analyse: it may write any runner file record. */
+const UNANALYSED = new Set([
+    "eval",
+    "unresolved-script",
+    "unparsed-script",
+    "external-command",
+    "unsupported-language",
+    "dynamic-command",
+    "unsupported-dialect",
+]);
 const sig = (e: FlowEdge) => `${e.from}\0${e.to}\0${JSON.stringify(e.props)}`;
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);

@@ -1,0 +1,1 @@
+{ "name": "local-lib", "exports": { ".": { "node": { "require": "./cjs.js", "import": "./esm.mjs" }, "default": "./cjs.js" } } }

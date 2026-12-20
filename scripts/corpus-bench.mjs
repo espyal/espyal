@@ -81,6 +81,25 @@ const traversal = {
     sinks: {},
     endKinds: {},
 };
+// JavaScript (Phase 6): files, AST and semantic nodes, local actions, node invocations, module references, calls,
+// access and flow edges, cross-language flows, runner operations, YAML origins whose forward trace reaches JS.
+const JS = "javascript";
+const javascript = {
+    files: 0,
+    parsed: 0,
+    notParsed: 0,
+    filesWithSyntaxErrors: 0,
+    astNodes: 0,
+    semanticNodes: {},
+    actions: {}, // local node actions by program status (analysed / not-parsed / missing)
+    nodeInvocations: {}, // CALLS_SCRIPT with language javascript, by target (parsed module / other file / unresolved)
+    imports: {},
+    calls: {},
+    edges: { READS: 0, WRITES: 0, FLOWS_TO: 0 },
+    crossLanguageFlows: {},
+    runnerOperations: {}, // JS node -[WRITES|READS]-> ResourceVersion / CallOutput, by relationship and channel
+    yamlOriginsIntoJs: 0,
+};
 // Shell: inline scripts and shell files, parsed (CONTAINS a bash root) or not and why; bash AST nodes; interpolations.
 const shell = {
     inline: { parsed: 0, unsupported: 0, ambiguous: 0, parseErrors: 0 },
@@ -151,7 +170,7 @@ for (const [, , , d] of dirs) {
         if (n.layer === "ast" && n.language === "bash") shell.astNodes++;
         if (n.layer === "semantic" && n.language === "bash") tally(shell.semanticNodes, n.type);
         if (n.type === "ShellCommand") tally(shell.commandKinds, JSON.parse(n.props).kind);
-        if (n.type === "FileWrite") {
+        if (n.type === "FileWrite" && n.language === "bash") {
             const t = JSON.parse(n.props).target;
             if (t) tally(shell.runnerFileWrites, graph.node(t).name);
         }
@@ -245,7 +264,8 @@ for (const [, , , d] of dirs) {
         if (b.type === "ImplicitInput") implicitBound.add(b.id);
     }
     for (const n of graph.nodes.values()) {
-        if (n.type === "EnvironmentEntry") flowNodes.environmentEntries++;
+        // Phase 3–5 comparable: YAML and shell process environments (JavaScript ones are in the javascript section).
+        if (n.type === "EnvironmentEntry" && n.language !== JS) flowNodes.environmentEntries++;
         if (n.type === "CallOutput" && n.props.includes('"provider":"command"')) flowNodes.commandOutputs++;
         if (n.type === "ImplicitInput") flowNodes.implicitInputs++;
     }
@@ -296,7 +316,10 @@ for (const [, , , d] of dirs) {
             tally(runner.versionsByContent, p.content);
             tally(runner.versionsByCertainty, p.certainty);
             if (p.dropped) runner.dropped++;
-        } else if (n.type === "FileRead" || (n.type === "ShellCommand" && JSON.parse(n.props).kind === "source")) {
+        } else if (
+            (n.type === "FileRead" && n.language === "bash") ||
+            (n.type === "ShellCommand" && JSON.parse(n.props).kind === "source")
+        ) {
             const vs = readsOf.get(n.id) ?? [];
             if (n.type === "ShellCommand" && !vs.length) continue;
             const res = vs.map((v) => props(props(v).resource));
@@ -326,6 +349,59 @@ for (const [, , , d] of dirs) {
         )
             runner.runtimeEnvResolved++;
     }
+    // Phase 6: JavaScript.
+    const jsFiles = new Set();
+    for (const n of graph.nodes.values()) {
+        if (n.language !== JS) {
+            if (n.type === "Action" && n.props?.includes('"program"'))
+                tally(javascript.actions, JSON.parse(n.props).program);
+            continue;
+        }
+        if (n.layer === "repository" && n.type === "File") {
+            javascript.files++;
+            jsFiles.add(n.file);
+            const p = JSON.parse(n.props ?? "{}");
+            if (p.notParsed) javascript.notParsed++;
+            else if (graph.out(n.id, "CONTAINS").some((e) => graph.node(e.to).type === "Program")) javascript.parsed++;
+            if (graph.out(n.id, "CONTAINS").some((e) => graph.node(e.to).name === "JS_SYNTAX"))
+                javascript.filesWithSyntaxErrors++;
+        }
+        if (n.layer === "ast") javascript.astNodes++;
+        if (n.layer === "semantic") tally(javascript.semanticNodes, n.type);
+    }
+    for (const e of graph.edges) {
+        const [a, b] = [graph.node(e.from), graph.node(e.to)];
+        if (e.rel === "CALLS_SCRIPT" && JSON.parse(e.props ?? "{}").language === JS)
+            tally(
+                javascript.nodeInvocations,
+                b.type === "UnresolvedReference"
+                    ? "unresolved"
+                    : graph.out(b.id, "CONTAINS").some((x) => graph.node(x.to).type === "Program")
+                      ? "parsed module"
+                      : "file not parsed"
+            );
+        if (a.language !== JS) {
+            if (e.rel === "FLOWS_TO" && b.language === JS)
+                tally(javascript.crossLanguageFlows, `${a.language} -> ${JS}`);
+            continue;
+        }
+        if (e.rel === "IMPORTS")
+            tally(
+                javascript.imports,
+                `${b.type}${b.type === "File" || b.type === "Module" ? ` (${JSON.parse(e.props).resolvedFrom ?? "-"})` : ""}`
+            );
+        if (e.rel === "CALLS") tally(javascript.calls, b.type);
+        if (e.rel in javascript.edges) javascript.edges[e.rel]++;
+        if (e.rel === "FLOWS_TO" && b.language !== JS) tally(javascript.crossLanguageFlows, `${JS} -> ${b.language}`);
+        if ((e.rel === "WRITES" || e.rel === "READS") && (b.type === "ResourceVersion" || b.type === "CallOutput"))
+            tally(javascript.runnerOperations, `${e.rel} ${JSON.parse(e.props ?? "{}").channel ?? b.type}`);
+    }
+    if (jsFiles.size)
+        for (const n of graph.nodes.values()) {
+            if (n.language !== "github-actions" || !["Input", "EnvVar", "ContextProperty"].includes(n.type)) continue;
+            if (fg.trace({ from: [n.id] }).paths.some((p) => p.nodes.some((x) => jsFiles.has(x.file))))
+                javascript.yamlOriginsIntoJs++;
+        }
     bindings.localSitesWithBindings += sites.local.size;
     bindings.externalSites += sites.external.size;
 }
@@ -344,6 +420,7 @@ console.log(
             flowNodes,
             shell,
             runner,
+            javascript,
             traversal: { ...traversal, ms: Math.round(traversal.ms), maxMs: Math.round(traversal.maxMs * 10) / 10 },
         },
         null,
