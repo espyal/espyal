@@ -6,7 +6,8 @@
 //   - call-entry / call-return edges from every BINDS_INPUT / BINDS_OUTPUT, and HAS_DEFAULT edges (unsited);
 //   - each command's process environment, as EnvironmentEntry nodes fed by the variables in scope.
 // Nothing is evaluated, no command is parsed, and nothing flows out of a Script, a Condition, an EnvironmentEntry, a
-// Context or an ExternalReference input: those are consumers or boundaries.
+// Context or an ExternalReference input: those are consumers or boundaries (an external action's summary, applied by
+// semantics, adds its own input -> output transfers).
 import type { Graph } from "../graph.js";
 import { nodeId, type EdgeRow, type Rel } from "../schema.js";
 import { EXPR_LANGUAGE } from "./expressions.js";

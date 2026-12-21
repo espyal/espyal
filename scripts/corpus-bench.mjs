@@ -5,6 +5,7 @@
 // repositories ever share a graph, so nothing can resolve across them.
 import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { jsEffect, mayWrite, shellEffect } from "../build/actions/effects.js";
 import { FlowGraph, generate, GraphDb } from "../build/index.js";
 
 const [root, outDir, ...cases] = process.argv.slice(2);
@@ -130,6 +131,60 @@ const runner = {
     runtimeEnvReferences: 0,
     runtimeEnvResolved: 0,
 };
+// Phase 7: external action summaries. Invocation sites by action and ref with their resolution; ActionModel nodes;
+// embedded github-script JavaScript; summarised members; resource transfers the summaries model; every operation
+// classified by the effect model (actions/effects.ts); rows by provenance. Embedded JavaScript is counted here only:
+// the Phase 2-6 sections above (references, boundaries, shell, javascript) skip it and the summary-provenance rows, so
+// they stay comparable with Phase 6.
+const actions = {
+    sites: {}, // action -> ref -> { sites, resolution }
+    byResolution: {}, // per external site: summary (match) / opaque (why)
+    analysis: {}, // every CALLS_ACTION site: native (local, resolved) / summary / opaque / unresolved local
+    actionModels: {}, // ActionModel node name -> variants
+    members: { inputs: {}, outputs: {} }, // external input / output identities: with a summary (declared or not) / opaque
+    embedded: {
+        githubScriptSites: {}, // sites of actions/github-script by resolution
+        scripts: 0, // embedded Modules (one per script scalar)
+        parsed: 0, // scripts with a Program
+        withSyntaxErrors: 0, // scripts with a recovered JS_SYNTAX diagnostic
+        fatal: 0, // script Arguments with a parse error (no module)
+        astNodes: 0,
+        semanticNodes: {},
+        interpolationsByPlacement: {},
+        wrapperReferences: {}, // ExternalReference of: wrapper (the API client, glob, io), by name
+        imports: {},
+        calls: {},
+        edges: { READS: 0, WRITES: 0, FLOWS_TO: 0 },
+        runnerOperations: {},
+        crossFlows: {}, // FLOWS_TO into and out of embedded scripts, by the other end (repository JavaScript apart)
+    },
+    resources: {
+        uploads: 0, // WRITES Step -> artifact version
+        downloadsByModel: {},
+        artifactToFiles: {}, // FLOWS_TO artifact version -> file version, by match evidence
+        artifactExternalOrigins: 0, // downloads with no producer in the analysed workflows
+        cacheSaves: 0,
+        cacheReads: {}, // READS Step -> cache version, by match class
+        cacheToFiles: {}, // FLOWS_TO cache version -> file version, by match class
+        cacheUnknownOrigins: 0,
+        checkouts: {}, // checkout versions by revision / snapshot
+        fileVersionsByAssumption: {}, // initial file versions a summary qualifies
+        gitConfigWrites: 0,
+        gitConfigRemovals: 0,
+    },
+    effects: { shell: {}, javascript: {}, mayWriteGithubOutput: { shell: 0, javascript: 0 } },
+    provenance: { nodes: { summary: 0, native: 0 }, edges: { summary: {}, native: 0 } },
+};
+// The command ends flow.ts treats as code it does not analyse (its UNANALYSED set), for the effect classification.
+const UNANALYSED = new Set([
+    "eval",
+    "unresolved-script",
+    "unparsed-script",
+    "external-command",
+    "unsupported-language",
+    "dynamic-command",
+    "unsupported-dialect",
+]);
 const tally = (m, k) => (m[k ?? "-"] = (m[k ?? "-"] ?? 0) + 1);
 let maxMs = 0;
 for (const [, , , d] of dirs) {
@@ -141,6 +196,15 @@ for (const [, , , d] of dirs) {
     totals.edges += graph.edges.length;
     totals.ms += summary.durationMs;
     maxMs = Math.max(maxMs, summary.durationMs);
+    // Repository JavaScript files (Phase 6); JavaScript rows of any other file are embedded scripts (Phase 7).
+    const jsFiles = new Set();
+    for (const n of graph.nodes.values())
+        if (n.language === JS && n.layer === "repository" && n.type === "File") jsFiles.add(n.file);
+    // A file-less JavaScript row (an ExternalReference, a Global) is embedded unless repository JavaScript refers to it.
+    const inFile = (n) => n.language === JS && n.file !== null && !jsFiles.has(n.file);
+    const repoRefs = new Set();
+    for (const e of graph.edges) if (jsFiles.has(graph.node(e.from).file)) repoRefs.add(e.to);
+    const embedded = (n) => inFile(n) || (n.language === JS && n.file === null && !repoRefs.has(n.id));
     for (const n of graph.nodes.values()) {
         if (n.type === "Diagnostic") totals.diagnostics++;
         if (n.layer === "semantic") totals.semantic++;
@@ -174,8 +238,8 @@ for (const [, , , d] of dirs) {
             const t = JSON.parse(n.props).target;
             if (t) tally(shell.runnerFileWrites, graph.node(t).name);
         }
-        if (n.type === "Interpolation") shell.interpolations++;
-        if (n.type === "ExternalReference") {
+        if (n.type === "Interpolation" && n.language === "bash") shell.interpolations++;
+        if (n.type === "ExternalReference" && !embedded(n)) {
             const k = JSON.parse(n.props).kind;
             if (k === "input") boundaries.externalInputIdentities++;
             else if (k === "output") boundaries.externalOutputIdentities++;
@@ -198,6 +262,8 @@ for (const [, , , d] of dirs) {
             }
             continue;
         }
+        if (e.rel === "REFERS_TO" && (embedded(graph.node(e.from)) || e.props?.includes('"source":"summary"')))
+            continue;
         if (["CALLS_ACTION", "CALLS_WORKFLOW", "DEPENDS_ON", "REFERS_TO"].includes(e.rel)) {
             const k = `${e.rel} -> ${t === "UnresolvedReference" || t === "ExternalReference" ? t : "resolved"}`;
             refs[k] = (refs[k] ?? 0) + 1;
@@ -349,17 +415,15 @@ for (const [, , , d] of dirs) {
         )
             runner.runtimeEnvResolved++;
     }
-    // Phase 6: JavaScript.
-    const jsFiles = new Set();
+    // Phase 6: JavaScript (repository files only; embedded scripts are in the actions section).
     for (const n of graph.nodes.values()) {
-        if (n.language !== JS) {
+        if (n.language !== JS || embedded(n)) {
             if (n.type === "Action" && n.props?.includes('"program"'))
                 tally(javascript.actions, JSON.parse(n.props).program);
             continue;
         }
         if (n.layer === "repository" && n.type === "File") {
             javascript.files++;
-            jsFiles.add(n.file);
             const p = JSON.parse(n.props ?? "{}");
             if (p.notParsed) javascript.notParsed++;
             else if (graph.out(n.id, "CONTAINS").some((e) => graph.node(e.to).type === "Program")) javascript.parsed++;
@@ -380,8 +444,9 @@ for (const [, , , d] of dirs) {
                       ? "parsed module"
                       : "file not parsed"
             );
+        if (embedded(a) || embedded(b)) continue;
         if (a.language !== JS) {
-            if (e.rel === "FLOWS_TO" && b.language === JS)
+            if (e.rel === "FLOWS_TO" && b.language === JS && !embedded(b))
                 tally(javascript.crossLanguageFlows, `${a.language} -> ${JS}`);
             continue;
         }
@@ -392,7 +457,8 @@ for (const [, , , d] of dirs) {
             );
         if (e.rel === "CALLS") tally(javascript.calls, b.type);
         if (e.rel in javascript.edges) javascript.edges[e.rel]++;
-        if (e.rel === "FLOWS_TO" && b.language !== JS) tally(javascript.crossLanguageFlows, `${JS} -> ${b.language}`);
+        if (e.rel === "FLOWS_TO" && b.language !== JS && !embedded(b))
+            tally(javascript.crossLanguageFlows, `${JS} -> ${b.language}`);
         if ((e.rel === "WRITES" || e.rel === "READS") && (b.type === "ResourceVersion" || b.type === "CallOutput"))
             tally(javascript.runnerOperations, `${e.rel} ${JSON.parse(e.props ?? "{}").channel ?? b.type}`);
     }
@@ -402,6 +468,174 @@ for (const [, , , d] of dirs) {
             if (fg.trace({ from: [n.id] }).paths.some((p) => p.nodes.some((x) => jsFiles.has(x.file))))
                 javascript.yamlOriginsIntoJs++;
         }
+    // Phase 7: external action summaries.
+    const kindOf = (v) => (v?.type === "ResourceVersion" ? props(props(v.id).resource).kind : null);
+    for (const e of graph.edges) {
+        const [a, b] = [graph.node(e.from), graph.node(e.to)];
+        const p = JSON.parse(e.props ?? "{}");
+        if (p.source === "summary") tally(actions.provenance.edges.summary, e.rel);
+        else actions.provenance.edges.native++;
+        if (e.rel === "CALLS_ACTION") {
+            if (b.type !== "ExternalReference") {
+                tally(
+                    actions.analysis,
+                    b.type === "UnresolvedReference" ? "unresolved local" : "native (local, resolved)"
+                );
+                continue;
+            }
+            tally(actions.analysis, p.resolution);
+            const uses = String(b.name ?? b.value ?? "");
+            const at = uses.lastIndexOf("@");
+            const [action, ref] = [uses.slice(0, at), uses.slice(at + 1)];
+            const res =
+                p.resolution === "summary"
+                    ? `summary ${p.version} (${p.match})`
+                    : String(p.reason ?? "").startsWith("unsupported version")
+                      ? "opaque (unsupported version)"
+                      : "opaque (no summary)";
+            tally(actions.byResolution, res.startsWith("summary") ? `summary (${p.match})` : res);
+            const r = ((actions.sites[action] ??= {})[/^[0-9a-f]{40}$/.test(ref) ? ref.slice(0, 7) : ref] ??= {
+                sites: 0,
+                resolution: res,
+            });
+            r.sites++;
+            if (action.toLowerCase() === "actions/github-script") tally(actions.embedded.githubScriptSites, res);
+        }
+        const side = (n) => (n.language === JS ? "javascript (repository)" : n.language);
+        if (e.rel === "FLOWS_TO" && embedded(a) !== embedded(b))
+            tally(actions.embedded.crossFlows, embedded(a) ? `embedded -> ${side(b)}` : `${side(a)} -> embedded`);
+        if (embedded(a)) {
+            if (e.rel in actions.embedded.edges) actions.embedded.edges[e.rel]++;
+            if (e.rel === "IMPORTS") tally(actions.embedded.imports, b.type);
+            if (e.rel === "CALLS") tally(actions.embedded.calls, b.type);
+            if ((e.rel === "WRITES" || e.rel === "READS") && (b.type === "ResourceVersion" || b.type === "CallOutput"))
+                tally(actions.embedded.runnerOperations, `${e.rel} ${p.channel ?? b.type}`);
+        }
+        const [ka, kb] = [kindOf(a), kindOf(b)];
+        if (e.rel === "WRITES" && kb === "artifact") actions.resources.uploads++;
+        if (e.rel === "WRITES" && kb === "cache") actions.resources.cacheSaves++;
+        if (e.rel === "READS" && kb === "cache" && a.type === "Step")
+            tally(actions.resources.cacheReads, p.match ?? "exact");
+        if (e.rel === "FLOWS_TO" && ka === "artifact" && kb === "file")
+            tally(actions.resources.artifactToFiles, `${p.match ?? "same run, name"}${p.run ? ` (${p.run} run)` : ""}`);
+        if (e.rel === "FLOWS_TO" && ka === "cache" && kb === "file")
+            tally(actions.resources.cacheToFiles, p.match ?? "exact");
+    }
+    for (const n of graph.nodes.values()) {
+        const p = JSON.parse(n.props ?? "{}");
+        if (p.source === "summary") actions.provenance.nodes.summary++;
+        else actions.provenance.nodes.native++;
+        if (n.type === "ActionModel") tally(actions.actionModels, n.name);
+        if (
+            n.type === "ExternalReference" &&
+            n.language === "github-actions" &&
+            (p.kind === "input" || p.kind === "output")
+        )
+            tally(
+                actions.members[`${p.kind}s`],
+                p.model ? (p.declared === false ? "summary (not declared)" : "summary") : "opaque"
+            );
+        if (
+            n.type === "Step" &&
+            graph.out(n.id, "CALLS_ACTION").some((e) => e.props?.includes('"resolution":"summary"'))
+        ) {
+            const am = graph.out(n.id, "CALLS_ACTION").map((e) => JSON.parse(e.props).model)[0];
+            const action = props(am).action;
+            if (/download-artifact$/.test(action)) tally(actions.resources.downloadsByModel, graph.node(am).name);
+        }
+        if (n.type === "Argument" && p.parseError !== undefined) actions.embedded.fatal++;
+        if (n.type === "ResourceVersion") {
+            const kind = props(p.resource).kind;
+            if (p.origin === "external") actions.resources.artifactExternalOrigins++;
+            if (p.origin === "cache-unknown") actions.resources.cacheUnknownOrigins++;
+            if (kind === "checkout") tally(actions.resources.checkouts, `${p.revision} / snapshot ${p.snapshot}`);
+            if (kind === "file" && p.content === "initial" && p.source === "summary")
+                tally(actions.resources.fileVersionsByAssumption, p.assumption);
+            // CO4 / CO5: <path>/.git/config receives the token (an Argument flows in, or the default is named); CO6.
+            if (kind === "file" && p.rule?.includes("CO4") && p.credentials !== "removed")
+                actions.resources.gitConfigWrites++;
+            if (p.credentials === "removed") actions.resources.gitConfigRemovals++;
+        }
+        if (embedded(n)) {
+            if (n.type === "Module") {
+                actions.embedded.scripts++;
+                if (graph.out(n.id, "DERIVED_FROM").some((e) => graph.node(e.to).type === "Program"))
+                    actions.embedded.parsed++;
+            }
+            if (n.layer === "ast") actions.embedded.astNodes++;
+            if (n.layer === "semantic") tally(actions.embedded.semanticNodes, n.type);
+            if (n.type === "Interpolation") tally(actions.embedded.interpolationsByPlacement, p.placement);
+            if (n.type === "ExternalReference" && p.of === "wrapper") tally(actions.embedded.wrapperReferences, n.name);
+        }
+    }
+    // Embedded scripts with recovered syntax errors: JS_SYNTAX diagnostics in a YAML file, one per script position.
+    actions.embedded.withSyntaxErrors += new Set(
+        [...graph.nodes.values()]
+            .filter((n) => n.type === "Diagnostic" && n.name === "JS_SYNTAX" && embedded(n))
+            .map((n) => `${n.file}:${n.props}`)
+    ).size;
+    // Effect model: every shell command and JavaScript operation as the traversal's B12 check classifies it
+    // (flow.ts otherWriters; the per-step environment check B4 is left out: no corpus step sets BASH_ENV, ENV or
+    // BASH_FUNC_*).
+    const parentOf = new Map();
+    for (const e of graph.edges)
+        if (
+            (e.rel === "CONTAINS" || e.rel === "EXECUTES") &&
+            ["ShellProcess", "ShellCommand"].includes(graph.node(e.to).type)
+        )
+            parentOf.set(e.to, e.from);
+    const dialect = (id) => {
+        for (let x = id; x; x = parentOf.get(x)) {
+            const d = props(x).dialect;
+            if (d === "bash" || d === "posix") return d;
+        }
+        return "bash";
+    };
+    const cls = (eff) =>
+        eff.unknown.some((u) => u.scope === "local")
+            ? "unknown (local)"
+            : eff.unknown.length
+              ? "unknown (service)"
+              : "known";
+    const fnode = (id) => fg.nodes.get(id);
+    for (const n of graph.nodes.values()) {
+        if (n.type === "ShellCommand" && n.language === "bash") {
+            const p = props(n.id);
+            const end = fg.commandEnd(fnode(n.id), "");
+            const eff = shellEffect({
+                name: n.name,
+                kind: p.kind,
+                dialect: dialect(n.id),
+                evaluates: !!p.evaluates,
+                program: UNANALYSED.has(end.kind) ? { analysed: false, reason: end.detail } : { analysed: true },
+                viaBuiltin: !!p.viaBuiltin,
+                environment: null,
+            });
+            tally(actions.effects.shell, `${p.kind}: ${cls(eff)}`);
+            if (mayWrite(eff, "GITHUB_OUTPUT")) actions.effects.mayWriteGithubOutput.shell++;
+        }
+        if (n.language === JS && ["OpaqueCall", "ChildProcess", "FileWrite", "FileRead"].includes(n.type)) {
+            const eff = jsEffect({ type: n.type, props: props(n.id) });
+            tally(actions.effects.javascript, `${embedded(n) ? "embedded" : "repository"} ${n.type}: ${cls(eff)}`);
+            if (n.type !== "FileWrite" || props(n.id).base !== "runner-file")
+                if (mayWrite(eff, "GITHUB_OUTPUT")) actions.effects.mayWriteGithubOutput.javascript++;
+        }
+    }
+    for (const e of graph.edges) {
+        const [a, m] = [graph.node(e.from), graph.node(e.to)];
+        if (e.rel !== "IMPORTS" || a.language !== JS || m.type === "Module") continue;
+        const mp = props(m.id);
+        const eff = jsEffect({
+            type: "Import",
+            props: {
+                specifier: mp.specifier ?? m.name,
+                resolution: m.type === "ExternalReference" ? "external" : "unresolved",
+                reason: mp.reason,
+            },
+        });
+        tally(actions.effects.javascript, `${embedded(a) ? "embedded" : "repository"} Import: ${cls(eff)}`);
+        if (mayWrite(eff, "GITHUB_OUTPUT")) actions.effects.mayWriteGithubOutput.javascript++;
+    }
     bindings.localSitesWithBindings += sites.local.size;
     bindings.externalSites += sites.external.size;
 }
@@ -421,6 +655,7 @@ console.log(
             shell,
             runner,
             javascript,
+            actions,
             traversal: { ...traversal, ms: Math.round(traversal.ms), maxMs: Math.round(traversal.maxMs * 10) / 10 },
         },
         null,

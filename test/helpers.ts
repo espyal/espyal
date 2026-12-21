@@ -118,6 +118,7 @@ export const ALLOWED = [
     "semantic:DefaultValue -> semantic:Input",
     "semantic:Output -> semantic:CallOutput",
     "reference:ExternalReference -> semantic:CallOutput",
+    "reference:ExternalReference -> reference:ExternalReference", // Phase 7: a summary's input -> output transfer
     ...["EnvVar", "MatrixVariable", "ImplicitInput", "Input"].map((x) => `semantic:${x} -> semantic:ImplicitInput`),
     "synthetic:Secret -> semantic:ImplicitInput",
     "synthetic:Secret -> semantic:Input",
@@ -186,4 +187,10 @@ export const ALLOWED = [
     ...JS_FROM.flatMap((a) => ["state:ResourceVersion", "semantic:CallOutput"].map((b) => `${a} -> ${b}`)),
     ...JS_FROM.map((a) => `${a} -> semantic:EnvironmentEntry`), // core.exportVariable: the process's own environment
     ...[...JS_TO, "semantic:FileRead"].map((b) => `synthetic:ContextProperty -> ${b}`),
+    // Phase 7 actions/checkout: the token input into <path>/.git/config (CO4)
+    "semantic:Argument -> state:ResourceVersion",
+    // Phase 7 github-script: a `${{ }}` site's text into the string, template, name or regular expression it lands in
+    ...["StringLiteral", "TemplateLiteral", "Identifier", "RegExpLiteral"].map(
+        (b) => `semantic:Interpolation -> ast:${b}`
+    ),
 ];

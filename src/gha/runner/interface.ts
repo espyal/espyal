@@ -22,6 +22,7 @@ export type PathRef = {
     text: string | null;
     startDirs?: { dir: string; site: string | null }[];
     reason?: string; // why the base is unknown
+    tree?: true; // every file under `text` (a directory with all its descendants), e.g. an artifact's or a cache's path
 };
 
 /** A piece of written text: static, or the value of a node spliced in (it may contain any text, newlines included).
@@ -41,7 +42,23 @@ export type ResourceOperation = {
     value?: string; // node whose FLOWS_TO carries the written content when `content` is absent (default: node)
     site?: string; // the command that started the program, when the operation is in code run from another program
     sites?: string[]; // when several nested commands started it: all of them, outermost first (`site` is the last)
-    flows?: false; // a read whose content reaches no node (READS only: e.g. `source` of a file the frontend cannot follow)
+    flows?: false; // content that reaches no node: a read (e.g. `source` of a file the frontend cannot follow), a write
+    // whose written value has no node (a credential an action writes from an input's default)
+    reader?: string; // the node that performs a read for `node` (READS from it; default: node)
+    caller?: string; // an inner step's operation that happens only when this calling step invokes the composite action
+    // Rows an action summary contributes (Phase 7): their provenance, the channel of their flows, extra version props.
+    summary?: {
+        model: string;
+        rule: string[];
+        channel?: string;
+        kind?: FlowKind;
+        hidden?: false; // a file set's read leaves out hidden files and directories (`.`-prefixed)
+        props?: Record<string, unknown>;
+        possible?: true; // the model may not hold for the ref (a major tag verified at one commit, NV1): flows possible
+        // A write of one joined version fed by several producers (a download's, a restore's matches), each FLOWS_TO
+        // with its own props (match evidence); `value` is ignored.
+        from?: { value: string; props: Record<string, unknown> }[];
+    };
 };
 
 /** A free read of the process environment the frontend could not bind itself (or bound to YAML / runner sources). */

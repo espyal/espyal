@@ -4,6 +4,7 @@ import { posix } from "node:path";
 import { parse, type ParseError } from "@babel/parser";
 import { locator, type Graph, type Loc } from "../graph.js";
 import { nodeId } from "../schema.js";
+import type { Precision } from "../gha/expressions.js";
 
 export const LANGUAGE = "javascript";
 export { JS_PARSER } from "./version.js";
@@ -70,10 +71,14 @@ export type JsNode = {
     native: BabelNode;
 };
 export type JsFileResult = {
+    /** The repository path; for embedded code (Phase 7) its owner's id, so every module-keyed map and id stays apart
+     * per script (buildGraph gives the rows the YAML file's path last). */
     file: string;
-    /** The repository File node. */
+    /** The repository File node (for embedded code: the File of the YAML document holding it). */
     fileId: string;
     decision: SourceTypeDecision;
+    /** Code embedded in a YAML scalar (actions/github-script), when this is not a repository file. */
+    embedded?: EmbeddedCode;
     /** The Program row, or null when not parsed (fatal error or too large). */
     root: string | null;
     /** Every AST node in pre-order (parents before children, children in field order); nodes[0] is the Program. */
@@ -86,13 +91,30 @@ export type JsFileResult = {
     notParsed: string | null;
 };
 
+const locOf = (n: Loc): Loc => ({
+    startOffset: n.startOffset,
+    endOffset: n.endOffset,
+    line: n.line,
+    col: n.col,
+    endLine: n.endLine,
+    endCol: n.endCol,
+});
 const isNode = (v: unknown): v is BabelNode =>
     typeof v === "object" && v !== null && typeof (v as { type?: unknown }).type === "string";
 // Positions and bookkeeping: locations are columns of the row, `extra` contributes `parenthesized` only.
 const SKIP = new Set(["type", "start", "end", "loc", "range", "extra", "errors", "comments", "tokens"]);
 
 /** A Diagnostic about a JavaScript file, contained by its repository File. */
-function jsDiagnostic(g: Graph, file: string, key: string, loc: Loc, code: string, message: string, severity: string) {
+function jsDiagnostic(
+    g: Graph,
+    file: string,
+    key: string,
+    loc: Loc,
+    code: string,
+    message: string,
+    severity: string,
+    container = nodeId("File", file)
+) {
     const id = g.addNode({
         id: nodeId("Diagnostic", LANGUAGE, file, key, code),
         layer: "diagnostic",
@@ -104,7 +126,7 @@ function jsDiagnostic(g: Graph, file: string, key: string, loc: Loc, code: strin
         value: message,
         props: { severity },
     });
-    g.addEdge("CONTAINS", nodeId("File", file), id);
+    g.addEdge("CONTAINS", container, id);
 }
 
 /**
@@ -201,6 +223,168 @@ export function ingestJavaScript(
         jsDiagnostic(g, file, `${file}#${i}`, at(err.pos), "JS_SYNTAX", message, "error");
     });
 
+    walk(g, ast, out, (st, en) => ({ loc: loc(st, en) }), fileId);
+    return out;
+}
+
+/** JavaScript embedded in a YAML scalar (Phase 7: actions/github-script v9.0.0): parsed with the frontend's parser
+ * as one module per scalar, its rows located in the YAML file. Filled in by semantics and data flow too. */
+export type EmbeddedCode = {
+    owner: string; // the YAML scalar holding the code (ids and module-keyed state are keyed by it)
+    path: string; // the YAML file
+    format: "github-script";
+    parameters: { name: string; binding: string }[]; // the wrapper's parameters in order, declared on the module (GS2)
+    props: Record<string, unknown>; // Module props (wrapper version, summary provenance, how the ref matched)
+    spans: { start: number; end: number }[]; // `${{ }}` sites, masked in the parsed text (GS8, R10)
+    sites: Map<number, string>; // span index -> its Interpolation node
+    returns: Set<string>; // values the top-level body returns (data flow)
+    completes: boolean; // the top-level body can complete without a return (data flow)
+};
+
+/**
+ * Parse embedded code (`text`: the scalar's value with every `${{ }}` masked by a same-length placeholder) as the
+ * body of an async function (GS1: Babel's script goal, `return` and `await` at top level, errors recovered, no
+ * plugins). Rows as ingestJavaScript's, ids `nodeId(type, "javascript", owner, structuralPath)`, located through
+ * `map` (props.precision when not exact); `owner -[SON {key: "script"}]-> Program`; Diagnostics in the YAML File. Each
+ * site becomes an Interpolation DERIVED_FROM the AST node it lands in, with its placement.
+ */
+export function ingestEmbedded(
+    g: Graph,
+    o: { text: string; fileId: string; map: Locate; embedded: Omit<EmbeddedCode, "sites" | "returns" | "completes"> }
+): JsFileResult {
+    const e: EmbeddedCode = { ...o.embedded, sites: new Map(), returns: new Set(), completes: true };
+    const out: JsFileResult = {
+        file: e.owner,
+        fileId: o.fileId,
+        decision: { sourceType: "commonjs", sourceTypeFrom: "default" },
+        embedded: e,
+        root: null,
+        nodes: [],
+        comments: [],
+        errors: [],
+        fatal: false,
+        notParsed: null,
+    };
+    const at = (offset: number) => {
+        const end = Math.min(offset + 1, o.text.length);
+        return o.map(Math.max(Math.min(offset, end - 1), 0), end).loc;
+    };
+    const diag = (key: string, offset: number, code: string, message: string, severity: string) =>
+        jsDiagnostic(g, e.owner, key, at(offset), code, message, severity, o.fileId);
+    let ast: ReturnType<typeof parse>;
+    try {
+        ast = parse(o.text, {
+            sourceType: "script",
+            allowReturnOutsideFunction: true,
+            allowAwaitOutsideFunction: true,
+            errorRecovery: true,
+            attachComment: false,
+            ranges: false,
+            tokens: false,
+            locations: false,
+            plugins: [],
+        });
+    } catch (err) {
+        if (!(err instanceof SyntaxError) && !(err instanceof RangeError)) throw err;
+        if (err instanceof RangeError) {
+            out.notParsed = "nesting deeper than the parser supports (its recursion exceeded the stack)";
+            diag(e.owner, 0, "JS_NOT_PARSED", `JavaScript not parsed: ${out.notParsed}`, "info");
+            return out;
+        }
+        const pe = err as ParseError;
+        const message = strip(pe.message);
+        out.errors.push({ message, offset: pe.pos ?? 0, reasonCode: reason(pe) });
+        out.fatal = true;
+        diag(e.owner, pe.pos ?? 0, "JS_SYNTAX", message, "error");
+        return out;
+    }
+    ast.errors.forEach((err, i) => {
+        const message = strip(err.message);
+        out.errors.push({ message, offset: err.pos, reasonCode: reason(err) });
+        diag(`${e.owner}#${i}`, err.pos, "JS_SYNTAX", message, "error");
+    });
+    walk(g, ast, out, o.map, e.owner);
+    g.addEdge("SON", e.owner, out.root!, { key: "script", idx: -1 });
+    const places = placements(out, e.spans);
+    e.spans.forEach((sp, i) => {
+        const p = places[i];
+        if (!p) return;
+        const ph = o.map(sp.start, sp.end);
+        const id = g.addNode({
+            id: nodeId("Interpolation", LANGUAGE, e.owner, i),
+            layer: "semantic",
+            language: LANGUAGE,
+            type: "Interpolation",
+            file: e.owner,
+            loc: locOf(g.node(p.node.id)),
+            props: {
+                placement: p.placement,
+                index: i,
+                // The placeholder's own location (the `${{ }}` text), within the node it is derived from.
+                placeholder: ph.precision === "scalar" ? undefined : [ph.loc.startOffset, ph.loc.endOffset],
+                placeholderPrecision: precisionOf(ph),
+                precision: g.props(p.node.id).precision,
+                denotes:
+                    "source text: the expression's value is spliced into the script before it is parsed, not a runtime variable",
+                source: "summary",
+                model: e.props.model,
+                rule: ["GS8", "R10"],
+            },
+        });
+        g.addEdge("DERIVED_FROM", id, p.node.id);
+        e.sites.set(i, id);
+    });
+    return out;
+}
+
+/** Per site, the innermost AST node or comment holding it in the parsed text, and what the text is there: a string,
+ * template text, a regular expression, a comment, or code (anything else: an identifier, an operator position). One
+ * pass over the nodes, each visiting the sites it holds (spans are sorted and disjoint): sites × depth, not sites ×
+ * nodes. */
+function placements(r: JsFileResult, spans: readonly Span[]) {
+    const best: (JsNode | null)[] = spans.map(() => null);
+    for (const n of [...r.nodes, ...r.comments])
+        for (let i = firstEndingAfter(spans, n.start); i < spans.length && spans[i].end <= n.end; i++) {
+            const b = best[i];
+            if (n.start <= spans[i].start && (!b || n.end - n.start <= b.end - b.start)) best[i] = n;
+        }
+    const kind: Record<string, string> = {
+        StringLiteral: "string",
+        DirectiveLiteral: "string",
+        TemplateElement: "template",
+        RegExpLiteral: "regexp",
+        CommentLine: "comment",
+        CommentBlock: "comment",
+    };
+    return best.map((node) => (node ? { node, placement: kind[node.type] ?? "code" } : null));
+}
+
+type Span = { start: number; end: number };
+/** The first of the sorted, disjoint `spans` ending after `offset` (binary search). */
+function firstEndingAfter(spans: readonly Span[], offset: number) {
+    let lo = 0;
+    let hi = spans.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (spans[mid].end <= offset) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+/** The index of the first `${{ }}` site overlapping [start, end) of embedded code, else -1. */
+export function siteAt(spans: readonly Span[], start: number, end: number) {
+    const i = firstEndingAfter(spans, start);
+    return i < spans.length && spans[i].start < end ? i : -1;
+}
+
+export type Locate = (start: number, end: number) => { loc: Loc; precision?: Precision };
+const precisionOf = (x: { precision?: Precision }) =>
+    x.precision && x.precision !== "exact" ? x.precision : undefined;
+
+/** The AST rows of a parse (pre-order, SON edges, comments); `owner` CONTAINS the Program (and the comments) of a
+ * repository file; embedded code hangs under its YAML scalar instead (ingestEmbedded). */
+function walk(g: Graph, ast: ReturnType<typeof parse>, out: JsFileResult, locate: Locate, owner: string) {
+    const file = out.file;
     // Iterative pre-order walk: minified code nests deeper than the JS stack allows recursion.
     const stack: [BabelNode, string, JsNode | null, string, number][] = [
         [ast.program as unknown as BabelNode, "p", null, "", -1],
@@ -238,13 +422,15 @@ export function ingestJavaScript(
             value = v.cooked; // null for an invalid escape in a tagged template
             props.raw = v.raw;
         }
+        const at = locate(n.start, n.end);
+        if (at.precision && at.precision !== "exact") props.precision = at.precision;
         g.addNode({
             id: self.id,
             layer: "ast",
             language: LANGUAGE,
             type: n.type,
             file,
-            loc: loc(n.start, n.end),
+            loc: at.loc,
             name: typeof n.name === "string" ? n.name : (extra?.raw ?? null),
             value: value === null || value === undefined || typeof value === "object" ? null : String(value),
             props,
@@ -256,7 +442,7 @@ export function ingestJavaScript(
         }
     }
     out.root = out.nodes[0].id;
-    g.addEdge("CONTAINS", fileId, out.root);
+    if (!out.embedded) g.addEdge("CONTAINS", owner, out.root);
     (ast.comments ?? []).forEach((c, i) => {
         const n = c as unknown as BabelNode & { value: string };
         const id = g.addNode({
@@ -265,10 +451,11 @@ export function ingestJavaScript(
             language: LANGUAGE,
             type: n.type,
             file,
-            loc: loc(n.start, n.end),
+            loc: locate(n.start, n.end).loc,
             value: n.value,
+            props: { precision: precisionOf(locate(n.start, n.end)) },
         });
-        g.addEdge("CONTAINS", fileId, id, { key: "comment", idx: i });
+        g.addEdge("CONTAINS", out.embedded ? out.root! : owner, id, { key: "comment", idx: i });
         out.comments.push({
             id,
             type: n.type,
@@ -280,7 +467,6 @@ export function ingestJavaScript(
             native: n,
         });
     });
-    return out;
 }
 
 /** Parse with the contract's options: no plugins (no JSX / TypeScript), comments kept apart, errors recovered. */

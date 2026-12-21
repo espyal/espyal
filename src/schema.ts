@@ -10,8 +10,9 @@ export const META = "Meta"; // facts about the generation run (duration, counts)
  * refused on open. 1: Phase 1, 2: Phase 2 (neither recorded it), 3: data flow (READS, WRITES, FLOWS_TO), 4: shell
  * scripts (bash AST rows, shell File nodes, Interpolation; Meta.shellParser; CALLS_SCRIPT), 5: runner state (layer
  * "state": RunnerResource, ResourceVersion), 6: JavaScript (javascript AST rows and File nodes; Meta.jsParser; CALLS,
- * IMPORTS). */
-export const SCHEMA_VERSION = 6;
+ * IMPORTS), 7: external action summaries (synthetic ActionModel nodes, ExternalReference -REFERS_TO-> ActionModel,
+ * CALLS_ACTION resolution props, summary FLOWS_TO between external input and output identities; Meta.actionModels). */
+export const SCHEMA_VERSION = 7;
 
 // `end` is a Cypher keyword, hence *Offset (as in TaintWire).
 export const NODE_COLUMNS = {

@@ -5,6 +5,8 @@
 // invocations at once (runner state written in a shell file run by a composite action's step) lists them in `sites`,
 // outermost first, ending with `site`: it pushes or pops them together. Cypher's variable-length paths cannot
 // match calls with returns, so the FLOWS_TO edges are loaded and searched here (breadth-first: shortest paths first).
+import { definesShellCode, jsEffect, mayWrite, shellEffect, type ShellOperation } from "./actions/effects.js";
+import { MODELS, resolveAction } from "./actions/registry.js";
 import type { Graph } from "./graph.js";
 import { NODE } from "./schema.js";
 import type { GraphDb } from "./store.js";
@@ -17,6 +19,8 @@ export type FlowNode = {
     file: string | null;
     line: number | null;
     col: number | null;
+    endLine?: number | null;
+    endCol?: number | null;
     name: string | null;
     value: string | null;
     props: Record<string, unknown>;
@@ -71,7 +75,13 @@ export class FlowGraph {
     private readonly bound = new Map<string, string[]>(); // Argument -> BINDS_INPUT targets
     private readonly parts = new Map<string, string[]>(); // DECLARES / EXECUTES / CONTAINS targets (what an element runs)
     private readonly imports = new Map<string, string[]>(); // JavaScript import site -> IMPORTS target
-    private byFile: Map<string, FlowNode[]> | null = null; // JavaScript writers and import sites per file (lazy)
+    private ops: {
+        shell: Map<string, FlowNode[]>;
+        js: Map<string, FlowNode[]>;
+        modulesOf: Map<string, string[]>;
+        envCode: Map<string, { name: string | null; why: string }[]>; // YAML file -> env variables that may define code (B4)
+        callers: Map<string, string[]>; // action file -> files of the steps calling an action defined in it
+    } | null = null; // B12's operation index (lazy, operationIndex)
 
     constructor(
         nodes: FlowNode[],
@@ -122,7 +132,7 @@ export class FlowGraph {
         const parse = (p: unknown) => (p ? (JSON.parse(p as string) as Record<string, unknown>) : {});
         const num = (x: unknown) => (x === null || x === undefined ? null : Number(x));
         const nodes = await db.query(
-            `MATCH (n:${NODE}) RETURN n.id AS id, n.layer AS layer, n.language AS language, n.type AS type, n.file AS file, n.line AS line, n.col AS col, n.name AS name, n.value AS value, n.props AS props`
+            `MATCH (n:${NODE}) RETURN n.id AS id, n.layer AS layer, n.language AS language, n.type AS type, n.file AS file, n.line AS line, n.col AS col, n.endLine AS endLine, n.endCol AS endCol, n.name AS name, n.value AS value, n.props AS props`
         );
         const rel = (r: string) =>
             db.query(`MATCH (a:${NODE})-[e:${r}]->(b:${NODE}) RETURN a.id AS f, b.id AS t, e.key AS k, e.props AS p`);
@@ -131,6 +141,8 @@ export class FlowGraph {
                 ...(n as Omit<FlowNode, "props" | "line" | "col">),
                 line: num(n.line),
                 col: num(n.col),
+                endLine: num(n.endLine),
+                endCol: num(n.endCol),
                 props: parse(n.props),
             })),
             (await rel("FLOWS_TO")).map((e) => ({
@@ -262,10 +274,15 @@ export class FlowGraph {
             // dispatcher, or a caller outside the repository, may supply it.
             // A JavaScript value whose inflows only select it (a file read's path, I2) has its own origin too (the file's
             // content): an end, while the trace also follows the selector.
-            const origin =
-                !forward &&
-                !targets &&
-                ((!st.stack.length && this.nodes.get(st.node)!.type === "Input") || this.selectedOnly(st.node));
+            // Forward, a `${{ }}` site of embedded JavaScript is an end (its value becomes program text, Phase 7 GS8)
+            // while the trace also follows the text into the value it lands in.
+            const origin = forward
+                ? !targets && this.spliced(st.node)
+                : !targets &&
+                  ((!st.stack.length && this.nodes.get(st.node)!.type === "Input") ||
+                      this.selectedOnly(st.node) ||
+                      this.partialOutput(st.node) ||
+                      this.noReturn(st.node));
             if ((!moves || origin) && !targets && !ends.has(st.node)) ends.set(st.node, k);
         }
 
@@ -322,6 +339,85 @@ export class FlowGraph {
         return n.type === "FileRead" && !!ins?.length && ins.every((e) => e.props.kind === "selector");
     }
 
+    /** A github-script result a body completing without a return sets to a constant (GS5): an origin of its own,
+     * while the trace also follows the returned values. */
+    private noReturn(id: string): boolean {
+        const n = this.nodes.get(id)!;
+        return n.type === "FileWrite" && n.language === "javascript" && n.props.noReturn !== undefined;
+    }
+
+    /** A `${{ }}` site of embedded JavaScript (github-script): the expression's value is spliced into the source. */
+    private spliced(id: string): boolean {
+        const n = this.nodes.get(id)!;
+        return n.type === "Interpolation" && n.language === "javascript";
+    }
+
+    /** An external output a summary fills from an input only possibly (checkout's ref, CO8; any transfer under a major
+     * tag): it has an origin of its own (the platform's alternative), while the trace also follows the input. */
+    private partialOutput(id: string): boolean {
+        const n = this.nodes.get(id)!;
+        const ins = this.in.get(id);
+        return (
+            n.type === "ExternalReference" &&
+            !!n.props.model &&
+            !!ins?.length &&
+            ins.every((e) => e.props.certainty === "possible")
+        );
+    }
+
+    /** An input or output identity of an external action (GitHub Actions): explained by its summary when one applies,
+     * else as opaque (naming the verified versions when only the version is not modelled). */
+    private externalMember(n: FlowNode, direction: "forward" | "backward"): Boundary | null {
+        const p = n.props;
+        if (n.language !== "github-actions" || (p.kind !== "input" && p.kind !== "output")) return null;
+        const of = String(p.of);
+        const am = p.model ? this.nodes.get(p.model as string) : undefined;
+        if (!am) {
+            const r = resolveAction(of);
+            const version = r.resolution === "opaque" && r.known ? `; no summary for this version: ${r.reason}` : "";
+            return direction === "forward"
+                ? { kind: "external-input", detail: `input of external ${of} (no definition to follow${version})` }
+                : { kind: "external", detail: `output ${n.name} of external ${of}${version}` };
+        }
+        const rules = (p.rule as string[]).join(", ") || String(p.manifest ?? "");
+        const what = `${String(p.kind)} ${n.name} of ${of} (summary ${am.name})`;
+        const line = p.possible ? "; not at every tag of the line" : "";
+        if (p.declared === false && p.kind === "input")
+            return {
+                kind: "action-input",
+                detail: `${what}: not declared by the summary; passed with a warning (${rules}), read by nothing the summary models`,
+            };
+        const model = MODELS.find((m) => m.action === am.props.action && m.version === am.props.version);
+        if (p.declared === false && model?.embedded)
+            return {
+                kind: "action-output",
+                detail: `${what}: not declared by the summary; set by the step's script through core.setOutput, if at all (${rules}): an analysed script's records reach the step's output directly`,
+            };
+        if (p.declared === false)
+            return {
+                kind: "action-output",
+                detail: `${what}: not declared by the summary; written only by code it does not model, if at all${rules ? ` (${rules})` : ""}`,
+            };
+        if (direction === "forward" && p.kind === "output")
+            return { kind: "unreferenced-output", detail: `${what} (${rules}) is not referenced in this invocation` };
+        if (direction === "forward") {
+            const to = model?.transfers.filter((t) => t.from.toLowerCase() === n.name!.toLowerCase()) ?? [];
+            const reach = to.length
+                ? `its value reaches output ${to.map((t) => `${t.to} (${t.rules.join(", ")})`).join(", ")}, which no step reads`
+                : "no output carries its value";
+            return { kind: "action-input", detail: `${what}: ${String(p.does)} (${rules}${line}); ${reach}` };
+        }
+        if (p.kind === "input")
+            return {
+                kind: "action-default",
+                detail: `${what} is not passed in this invocation: ${p.default !== undefined ? `its default ${String(p.default)} applies (R2)` : p.fallback ? `the action uses ${String(p.fallback)} (${rules})` : "no default (empty)"}`,
+            };
+        return {
+            kind: p.value === "platform" ? "platform" : "action-output",
+            detail: `${what}: ${String(p.does)} (${rules}${line})`,
+        };
+    }
+
     private targets(site: string | undefined): FlowNode[] {
         return (this.callee.get(site ?? "") ?? []).map((t) => this.nodes.get(t)!);
     }
@@ -367,11 +463,14 @@ export class FlowGraph {
                       };
             if (n.type === "Condition")
                 return { kind: "condition", detail: "decides whether its element runs (HAS_CONDITION); not a value" };
-            if (n.type === "ExternalReference")
+            if (n.type === "ExternalReference") {
+                const b = this.externalMember(n, direction);
+                if (b) return b;
                 return {
                     kind: "external-input",
                     detail: `input of external ${String(p.of)} (no definition to follow)`,
                 };
+            }
             if (n.type === "Expression") {
                 const o = this.owner.get(id);
                 const on = o ? this.nodes.get(o) : undefined;
@@ -384,7 +483,7 @@ export class FlowGraph {
             if (n.type === "FileWrite" && n.language === "bash") return this.shell(n, true);
             if (outs) return { kind: "context", detail: "continues only in another invocation context" };
             if (n.type === "ResourceVersion") return this.version(n, true);
-            if (n.type === "CallOutput" && p.provider === "command")
+            if (n.type === "CallOutput" && (p.provider === "command" || p.provider === "external"))
                 return { kind: "unreferenced-output", detail: `step output ${n.name} is not referenced` };
             if (n.language === "bash") return this.shell(n, true);
             if (n.type === "Argument") {
@@ -474,7 +573,15 @@ export class FlowGraph {
             case "Variable":
                 return { kind: "external", detail: `configuration variable ${n.name}` };
             case "ExternalReference":
-                return { kind: "external", detail: `output ${n.name} of external ${String(p.of)}` };
+                return (
+                    this.externalMember(n, direction) ?? {
+                        kind: "external",
+                        detail:
+                            p.of === undefined
+                                ? `external ${String(p.kind)} ${n.name} (definition only)`
+                                : `output ${n.name} of external ${String(p.of)}`,
+                    }
+                );
             case "CallOutput": {
                 if (p.opaque !== false) {
                     return p.provider === "command"
@@ -537,6 +644,11 @@ export class FlowGraph {
         const p = n.props;
         const callees = () => this.targets(n.id);
         if (direction === "forward") {
+            if (this.spliced(n.id))
+                return {
+                    kind: "source-text",
+                    detail: `spliced into the JavaScript source of a github-script script (${String(p.placement)}) before it is parsed (GS8, R10)`,
+                };
             if (this.out.get(n.id)?.length) return null;
             switch (n.type) {
                 case "OpaqueCall":
@@ -581,6 +693,11 @@ export class FlowGraph {
                 detail: `${n.type}${n.name ? ` ${n.name}` : ""}: not used further (a condition, callee, statement result or value without modelled consumer)`,
             };
         }
+        if (this.noReturn(n.id))
+            return {
+                kind: "constant",
+                detail: `result of a github-script script whose body can complete without a return: ${String(n.props.noReturn)} (GS5)`,
+            };
         if (this.in.get(n.id)?.length && !this.selectedOnly(n.id)) return null;
         switch (n.type) {
             case "ProcessArgument":
@@ -628,6 +745,11 @@ export class FlowGraph {
             case "ExternalReference": {
                 const k = this.runtime(n);
                 if (k) return k;
+                if (p.of === "wrapper")
+                    return {
+                        kind: "unmodelled-api",
+                        detail: `${n.name}: what a github-script wrapper parameter gives (GS2), not modelled`,
+                    };
                 return { kind: "external", detail: `${String(p.of)} ${n.name} (outside the repository; not analysed)` };
             }
             case "Parameter":
@@ -691,8 +813,22 @@ export class FlowGraph {
                 detail: `${n.name}: no definition reaches this read (undefined, or assigned where not tracked)`,
             };
         }
-        if (n.type === "Identifier" && this.nodes.get(n.id)) {
-            // A binding written by a for-in/of head, a catch clause or a destructuring default without a value.
+        if (n.type === "Identifier") {
+            // A catch clause's parameter (or a name its pattern binds): its reads refer to the Variable it declares,
+            // which has the binding's location.
+            const declared = (this.out.get(n.id) ?? [])
+                .flatMap((e) => this.refTargets.get(e.to) ?? [])
+                .map((t) => this.nodes.get(t)!);
+            if (
+                declared.some(
+                    (v) => v.type === "Variable" && v.props.kind === "catch" && v.line === n.line && v.col === n.col
+                )
+            )
+                return {
+                    kind: "exception",
+                    detail: `${n.name}: the value thrown into this catch handler (by code in its try block, or code it calls)`,
+                };
+            // A binding written by a for-in/of head or a destructuring default without a value.
             return { kind: "origin", detail: `binding ${n.name} without an incoming value` };
         }
         if (/Literal$/.test(n.type) || n.type === "TemplateElement")
@@ -702,66 +838,168 @@ export class FlowGraph {
     }
 
     /** What else in the step declaring CallOutput `co` may write GITHUB_OUTPUT records Espyal cannot see (B12): a
-     * record of unknown name, a command not analysed (external program, other language, unresolved or unparsed
-     * script, eval, dynamic command), a write to a computed path, a JavaScript child process. Every command of the step
-     * counts, wherever it runs relative to the literal record (shortcut: no ordering against the record's write). */
+     * record of unknown name, and every operation of the step whose effect model (actions/effects.ts) may write the file
+     * beyond the records Espyal parses: an unknown effect (an external program, code not analysed, eval, a dynamic
+     * command, a builtin outside the dialect's table, a JavaScript child process or unknown call) or a write to a
+     * computed path. Shell builtins of the parsed dialect write only through their redirections (parsed). Every
+     * operation of the step counts, wherever it runs relative to the literal record (shortcut: no ordering against the
+     * record's write). JavaScript modules are keyed by module identity (two github-script scripts share a YAML file). */
     private otherWriters(co: FlowNode): string[] {
         const out = new Set<string>();
         if (co.props.unknownWriters) out.add("a record whose name is not static");
         const at = (n: FlowNode, what: string) => `${what} (${n.file}:${n.line ?? "?"})`;
         const step = this.declaredBy.get(co.id) ?? "";
         const seen = new Set([step]);
-        const queue = [step];
-        const files: string[] = [];
-        const index = this.writersByFile();
+        const queue: [string, "bash" | "posix"][] = [[step, "bash"]];
+        const modules: string[] = [];
+        const index = this.operationIndex();
+        const environment = this.environmentCode(step);
+        const defining = new Set<string>(); // what may define code for the step's shell commands
+        const envFor = (dialect: "bash" | "posix") => {
+            const why = environment.filter((x) => definesShellCode(x.name, dialect)).map((x) => x.why);
+            why.forEach((w) => defining.add(w));
+            return why.length ? why.join(", ") : null;
+        };
         while (queue.length) {
-            const n = this.nodes.get(queue.pop()!);
+            const [id, inherited] = queue.pop()!;
+            const n = this.nodes.get(id);
             if (!n) continue;
+            // The dialect of the shell code below: an inline script's, a shell file's.
+            const dialect = n.props.dialect === "posix" || n.props.dialect === "bash" ? n.props.dialect : inherited;
             if (n.language === "javascript" && (n.type === "File" || n.type === "Module")) {
-                if (!files.includes(n.file!)) files.push(n.file!);
+                for (const m of n.type === "Module" ? [n.id] : (index.modulesOf.get(n.file!) ?? []))
+                    if (!modules.includes(m)) modules.push(m);
                 continue;
             }
             // A shell file run or sourced by the step: its process (the file's top level).
             if (n.type === "File" && n.layer === "repository")
-                for (const x of index.get(n.file!) ?? [])
-                    if (x.type === "ShellProcess" && !seen.has(x.id)) queue.push((seen.add(x.id), x.id));
-            if (n.type === "ShellCommand" && UNANALYSED.has(this.commandEnd(n, "").kind))
-                out.add(at(n, n.name ?? "a dynamic command"));
-            if (n.type === "ShellCommand" && n.props.preload)
-                out.add(at(n, `modules node preloads (${(n.props.preload as string[]).join(", ")})`));
+                for (const x of index.shell.get(n.file!) ?? [])
+                    if (!seen.has(x.id)) queue.push([(seen.add(x.id), x.id), dialect]);
+            if (n.type === "ShellCommand") {
+                const p = n.props;
+                const end = this.commandEnd(n, "");
+                const effect = shellEffect({
+                    name: n.name,
+                    kind: p.kind as ShellOperation["kind"],
+                    dialect,
+                    evaluates: !!p.evaluates,
+                    program: UNANALYSED.has(end.kind) ? { analysed: false, reason: end.detail } : { analysed: true },
+                    viaBuiltin: !!p.viaBuiltin,
+                    environment: envFor(dialect),
+                });
+                if (mayWrite(effect, "GITHUB_OUTPUT")) out.add(at(n, n.name ?? "a dynamic command"));
+                if (p.preload) out.add(at(n, `modules node preloads (${(p.preload as string[]).join(", ")})`));
+            }
             if (n.type === "FileWrite" && n.language === "bash" && !n.props.path && !n.props.target)
                 out.add(at(n, "a write to a computed path"));
             for (const t of [...(this.parts.get(n.id) ?? []), ...(this.callee.get(n.id) ?? [])])
-                if (!seen.has(t)) queue.push((seen.add(t), t));
+                if (!seen.has(t)) queue.push([(seen.add(t), t), dialect]);
         }
-        // The modules the program loads (its local import closure).
-        for (let i = 0; i < files.length; i++)
-            for (const x of index.get(files[i]) ?? []) {
-                if (x.language !== "javascript") continue;
-                if (x.type === "ChildProcess") out.add(at(x, `child process of ${String(x.props.api)}`));
-                else if (x.type === "FileWrite" && x.props.base === "unknown")
-                    out.add(at(x, `${String(x.props.api)} to a computed path`));
+        if (defining.size) out.add(`shell code the environment may define (${[...defining].join(", ")})`);
+        // The modules the program loads (its local import closure); loading code Espyal does not analyse (a package,
+        // a module not found or named at run time) is an unknown effect (B3).
+        for (let i = 0; i < modules.length; i++)
+            for (const x of index.js.get(modules[i]) ?? []) {
+                // Records Espyal parses (runner-file writes) are the step's known writes, not other writers.
+                if (x.type !== "FileWrite" || x.props.base !== "runner-file") {
+                    const effect = jsEffect(x);
+                    if (mayWrite(effect, "GITHUB_OUTPUT"))
+                        out.add(
+                            at(
+                                x,
+                                x.type === "ChildProcess"
+                                    ? `child process of ${String(x.props.api)}`
+                                    : x.type === "FileWrite"
+                                      ? `${String(x.props.api)} to a computed path`
+                                      : `${String(x.props.callee)} (unknown call)`
+                            )
+                        );
+                }
                 for (const t of this.imports.get(x.id) ?? []) {
                     const m = this.nodes.get(t)!;
-                    if (m.type === "Module" && !files.includes(m.file!)) files.push(m.file!);
+                    if (m.type === "Module") {
+                        if (!modules.includes(m.id)) modules.push(m.id);
+                        continue;
+                    }
+                    const load = jsEffect({
+                        type: "Import",
+                        props: {
+                            specifier: m.props.specifier ?? m.name,
+                            resolution: m.type === "ExternalReference" ? "external" : "unresolved",
+                            reason: m.props.reason,
+                        },
+                    });
+                    const what = m.props.specifier ?? m.name ?? "a module named at run time";
+                    if (mayWrite(load, "GITHUB_OUTPUT")) out.add(at(x, `loads ${String(what)} (not analysed)`));
                 }
             }
         return [...out].sort();
     }
 
-    /** Per repository file: its shell file processes, JavaScript child processes, file writes and import sites. */
-    private writersByFile(): Map<string, FlowNode[]> {
-        if (!this.byFile) {
-            this.byFile = new Map();
+    /** Shell file processes per repository file; per JavaScript Module, its operations (child processes, unknown calls,
+     * file writes) and import sites; the Modules of each file. A JavaScript row belongs to the Module of its file whose
+     * span contains it: embedded scripts' rows carry their YAML file (several scripts per file). */
+    private operationIndex() {
+        if (!this.ops) {
+            const shell = new Map<string, FlowNode[]>();
+            const js = new Map<string, FlowNode[]>();
+            const modulesOf = new Map<string, string[]>();
             for (const n of this.nodes.values())
-                if (
-                    (n.type === "ShellProcess" && n.language === "bash") ||
-                    (n.language === "javascript" &&
-                        (n.type === "ChildProcess" || n.type === "FileWrite" || this.imports.has(n.id)))
-                )
-                    push(this.byFile, n.file!, n);
+                if (n.type === "Module" && n.language === "javascript") push(modulesOf, n.file!, n.id);
+            const pos = (n: FlowNode, end = false) =>
+                (end ? (n.endLine ?? Infinity) : (n.line ?? -Infinity)) * 1e6 + (end ? (n.endCol ?? 0) : (n.col ?? 0));
+            for (const n of this.nodes.values())
+                if (n.type === "ShellProcess" && n.language === "bash") push(shell, n.file!, n);
+                else if (
+                    n.language === "javascript" &&
+                    (["ChildProcess", "FileWrite", "OpaqueCall"].includes(n.type) || this.imports.has(n.id))
+                ) {
+                    const ms = modulesOf.get(n.file!) ?? [];
+                    const m =
+                        ms.length === 1
+                            ? ms[0]
+                            : ms.find((x) => {
+                                  const mn = this.nodes.get(x)!;
+                                  return pos(mn) <= pos(n) && pos(n) <= pos(mn, true);
+                              });
+                    if (m) push(js, m, n);
+                }
+            // B4: env: variables and GITHUB_ENV records (of such a name, or of a name that is not static) per file.
+            const envCode = new Map<string, { name: string | null; why: string }[]>();
+            const callers = new Map<string, string[]>();
+            const at = (n: FlowNode) => `(${n.file}:${n.line ?? "?"})`;
+            for (const n of this.nodes.values()) {
+                const res = n.type === "ResourceVersion" ? this.nodes.get(n.props.resource as string) : undefined;
+                const code = (name: string | null) => definesShellCode(name, "posix"); // the wider dialect
+                if (n.type === "EnvVar" && n.language === "github-actions" && n.name !== null && code(n.name))
+                    push(envCode, n.file!, { name: n.name, why: `${n.name} in env: ${at(n)}` });
+                else if (res?.props.kind === "env" && !n.props.dropped && code(n.name))
+                    push(envCode, n.file!, {
+                        name: n.name,
+                        why: `a GITHUB_ENV record ${n.name === null ? "whose name is not static" : `of ${n.name}`} ${at(n)}`,
+                    });
+            }
+            for (const [site, ts] of this.callee)
+                for (const t of ts) {
+                    const a = this.nodes.get(t);
+                    if (a?.type === "Action" && this.nodes.get(site)?.type === "Step")
+                        push(callers, a.file!, this.nodes.get(site)!.file!);
+                }
+            this.ops = { shell, js, modulesOf, envCode, callers };
         }
-        return this.byFile;
+        return this.ops;
+    }
+
+    /** B4: why the shell code a step runs may start with functions or a startup file from its environment: a variable
+     * of ENVIRONMENT_CODE in an env: or a GITHUB_ENV record of the step's workflow file, or (a composite action's step)
+     * of a file calling the action; null: none. shortcut: per file and regardless of step order (any job, any step);
+     * upgrade to the runner state's per-step env versions if this makes builtins unknown where they need not be. */
+    private environmentCode(step: string): { name: string | null; why: string }[] {
+        const { envCode, callers } = this.operationIndex();
+        const files = [this.nodes.get(step)?.file ?? ""];
+        for (let i = 0; i < files.length; i++)
+            for (const f of callers.get(files[i]) ?? []) if (!files.includes(f)) files.push(f);
+        return files.flatMap((f) => envCode.get(f) ?? []);
     }
 
     /** Node.js APIs whose values come from the machine, the process or a child process (node-models.ts): no inflow. */
@@ -783,10 +1021,38 @@ export class FlowGraph {
         const p = n.props;
         const res = this.nodes.get(p.resource as string);
         const kind = res?.props.kind;
+        const rules = Array.isArray(p.rule) ? ` (${(p.rule as string[]).join(", ")})` : "";
+        // Phase 7 action summaries: an artifact or cache entry outside the analysed workflows, one no saved entry is
+        // comparable with, a checkout's tree (the snapshot, or another revision).
+        if (p.origin === "external")
+            return {
+                kind: "artifact-external",
+                detail: `artifact ${n.name ?? "(name not static)"}: ${String(p.reason)}; its content is not known${rules}`,
+            };
+        if (p.origin === "cache-unknown")
+            return {
+                kind: "cache-unknown",
+                detail: `cache entry for key ${n.name ?? "(not static)"}: ${String(p.reason)}; the restored content is not known${rules}`,
+            };
+        if (kind === "checkout") {
+            const what = `checkout into ${n.name ?? "(path not static)"} (line ${n.line ?? "?"})`;
+            return p.snapshot === "assumed"
+                ? {
+                      kind: "checkout",
+                      detail: `${what}: the triggering commit of the workflow repository, assumed to be the analysed snapshot${rules}`,
+                  }
+                : {
+                      kind: "not-snapshot",
+                      detail: `${what}: ${String(p.repository ?? "the workflow repository")} at ${String(p.ref ?? "its default branch")} (${String(p.revision)}), not the analysed snapshot${rules}`,
+                  };
+        }
         if (kind === "artifact" || kind === "cache")
             return {
                 kind,
-                detail: `${kind} ${n.name ?? "(name not static)"}: content not modelled (${String(p.lifecycle)} lifecycle)`,
+                detail:
+                    p.source === "summary"
+                        ? `${kind} ${n.name ?? "(name not static)"}: ${forward ? `read by no analysed ${kind === "artifact" ? "download" : "restore"}` : "no analysed file content reaches it"} (${String(p.lifecycle)} lifecycle${rules ? `;${rules.slice(1, -1)}` : ""})`
+                        : `${kind} ${n.name ?? "(name not static)"}: content not modelled (${String(p.lifecycle)} lifecycle)`,
             };
         if (kind === "file") {
             const path = `${String(res!.props.base)} file ${n.name ?? "(path not static)"}`;

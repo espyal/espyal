@@ -57,7 +57,27 @@ export async function stats(db: GraphDb, dbPath: string) {
             sites: new Set(bindings.map((r) => JSON.parse(r.p as string).site)).size,
         },
     };
-    // Data flow: FLOWS_TO by kind, certainty, invocation role, channel and provenance.
+    // External action invocations by resolution (Phase 7): summarised (per model) or opaque.
+    const calls = await db.query(
+        `MATCH ()-[e:CALLS_ACTION]->(:${NODE} {type: 'ExternalReference'}) RETURN e.props AS p`
+    );
+    const actions = { summary: 0, opaque: 0, unsupported: 0, byModel: {} as Record<string, number> };
+    for (const r of calls) {
+        const p = JSON.parse((r.p as string) ?? "{}");
+        if (p.resolution === "summary") {
+            actions.summary++;
+            const m = String(p.model);
+            actions.byModel[m] = (actions.byModel[m] ?? 0) + 1;
+        } else actions.opaque++;
+        if (p.reason) actions.unsupported++;
+    }
+    const models = await db.query(`MATCH (n:${NODE} {type: 'ActionModel'}) RETURN n.id AS id, n.name AS name`);
+    actions.byModel = Object.fromEntries(
+        Object.entries(actions.byModel)
+            .map(([id, n]) => [String(models.find((m) => m.id === id)?.name ?? id), n] as const)
+            .sort(([a], [b]) => (a < b ? -1 : 1))
+    );
+    // Data flow: FLOWS_TO by kind, certainty, invocation role, channel, provenance and source (native / summary).
     const flowRows = await db.query(`MATCH ()-[e:FLOWS_TO]->() RETURN e.props AS p`);
     const tally = (k: string) => {
         const out: Record<string, number> = {};
@@ -75,6 +95,7 @@ export async function stats(db: GraphDb, dbPath: string) {
         byChannel: tally("channel"),
         byVia: tally("via"),
         byCrosses: tally("crosses"),
+        bySource: tally("source"),
     };
     // Shell: inline scripts by effective-shell support, shell files, and what was parsed (an owner CONTAINS a bash root).
     const owners = await db.query(
@@ -156,6 +177,7 @@ export async function stats(db: GraphDb, dbPath: string) {
         relationships,
         references,
         expressions,
+        actions,
         flows,
         shell,
         javascript,

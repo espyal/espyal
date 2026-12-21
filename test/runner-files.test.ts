@@ -372,7 +372,7 @@ describe("artifacts and caches", () => {
     const reads = (i: number) =>
         t.g.edges.filter((e) => e.rel === "READS" && e.from === steps[i].id).map((e) => JSON.parse(e.props!));
 
-    it("models upload / download as WRITES and READS of an artifact resource, without content flow", () => {
+    it("models upload / download as WRITES and READS of an artifact resource, with content flow (Phase 7)", () => {
         const [art] = t.res("artifact");
         expect([art.name, t.h.props(art)]).toEqual([
             "dist",
@@ -398,8 +398,15 @@ describe("artifacts and caches", () => {
                 reason: "the downloading job does not need the uploading job: it may run first",
             },
         ]);
-        for (const x of t.versionsOf(art.id))
-            expect(t.g.edges.filter((e) => e.rel === "FLOWS_TO" && (e.from === x.id || e.to === x.id))).toEqual([]);
+        // Phase 7 (UA1, DA3): the files under path flow into the artifact, and it into each download's files; the
+        // summary's rows carry its provenance.
+        const flows = t.g.edges.filter((e) => e.rel === "FLOWS_TO" && (e.from === v.id || e.to === v.id));
+        expect(flows.map((e) => [e.to === v.id ? "in" : "out", t.g.node(e.to === v.id ? e.from : e.to).name])).toEqual([
+            ["in", "dist/**"],
+            ["out", "**"],
+            ["out", "**"],
+        ]);
+        for (const e of flows) expect(JSON.parse(e.props!)).toMatchObject({ channel: "artifact", source: "summary" });
     });
 
     it("identifies a cache by its key in the repository scope, restored possibly", () => {
@@ -430,6 +437,7 @@ describe("artifacts and caches", () => {
                     "        with:",
                     "          name: site",
                     "          run-id: ${{ github.event.workflow_run.id }}",
+                    "          github-token: ${{ github.token }}", // Phase 7: DA5, run-id counts only with a token
                     "      - uses: actions/download-artifact@v4",
                     "        with:",
                     "          name: site",
@@ -447,7 +455,15 @@ describe("artifacts and caches", () => {
     });
 
     it("leaves other external actions opaque", () => {
-        expect(t.h.all("RunnerResource").map((n) => t.h.props(n).kind)).toEqual(["artifact", "cache"]);
+        // Phase 7: the summarised actions' file sets (the upload's and save's paths, the downloads' destinations).
+        expect(t.h.all("RunnerResource").map((n) => [t.h.props(n).kind, n.name])).toEqual([
+            ["artifact", "dist"],
+            ["cache", "deps-v1"],
+            ["file", "dist/**"],
+            ["file", ".cache/**"],
+            ["file", "**"],
+            ["file", "**"],
+        ]);
         expect(t.g.out(steps[2].id, "WRITES")).toEqual([]);
     });
 });

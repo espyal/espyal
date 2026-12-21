@@ -17,6 +17,7 @@ import { nodeModels, processSummaries, type JsFileOperation } from "./javascript
 import { nodeResolver } from "./javascript/resolve.js";
 import { bindActions } from "./javascript/binding.js";
 import { jsRunnerOperations } from "./javascript/runner-adapter.js";
+import { bindGithubScript, embeddedScripts } from "./javascript/github-script.js";
 import { ingestYaml } from "./yaml/frontend.js";
 
 const SKIP_DIRS = new Set([".git", "node_modules"]);
@@ -155,12 +156,15 @@ export function buildGraph(
         diagnostics += r.errors.length + (r.notParsed ? 1 : 0);
         return r;
     });
+    // JavaScript embedded in YAML (Phase 7: actions/github-script v9 scripts), analysed with the repository's modules.
+    const embedded = embeddedScripts(g, gha);
+    for (const r of embedded) diagnostics += r.errors.length + (r.notParsed ? 1 : 0);
     // JavaScript semantics and data flow (independent of YAML and shell), with Node.js module resolution over the
     // snapshot and the Node.js API models; then each module's process summary, which the shell binds where a command
     // runs it (`node f.js`, a node-shebang file).
     const all = new Set([...paths, ...sources.map((s) => s.path)]);
     const node = nodeModels(g);
-    const javascript = analyzeJavaScript(g, js, {
+    const javascript = analyzeJavaScript(g, [...js, ...embedded], {
         resolve: nodeResolver(new Map(js.map((r) => [r.file, r.fileId])), all, packages),
         models: node.models,
     });
@@ -173,13 +177,19 @@ export function buildGraph(
         g,
         shell.filter((a) => g.node(a.owner).type === "Script")
     );
-    // Local JavaScript actions: entry modules, inputs and the calling steps' environment (Phase 6, Stage 6).
+    // github-script steps run their parsed script (Phase 7); then local JavaScript actions and those steps: entry
+    // modules, inputs and the calling steps' environment (Phase 6, Stage 6).
+    bindGithubScript(g, javascript, embedded);
     bindActions(g, javascript);
     // Last: what the runner does with the files and environment the programs use (Phase 5), Bash and JavaScript
     // operations of one step in execution order.
     const operations = node.operations(g);
     const { ops, reads } = runnerOperations(g, shell, (at) => jsRunnerOperations(g, javascript, operations, at));
     runnerState(g, ops, reads, all);
+    // Embedded code's rows carried their owner's id as `file` (module-keyed state per script); they belong to the YAML
+    // file that holds them.
+    const owners = new Map(embedded.map((r) => [r.file, r.embedded!.path]));
+    for (const n of g.nodes.values()) if (n.file !== null && owners.has(n.file)) n.file = owners.get(n.file)!;
     const dangling = g.dangling();
     if (dangling.length)
         throw new Error(`espyal: ${dangling.length} dangling relationship(s), first ${JSON.stringify(dangling[0])}`);

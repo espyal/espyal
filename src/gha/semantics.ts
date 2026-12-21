@@ -10,6 +10,8 @@ import { nodeId, type EdgeRow, type NodeRow } from "../schema.js";
 import { YamlView } from "../yaml/view.js";
 import { actionEnvironment, isNodeAction } from "../javascript/binding.js";
 import { inputVariable } from "../javascript/node-models.js";
+import { resolveAction, sources } from "../actions/registry.js";
+import type { ActionModel, ActionResolution } from "../actions/types.js";
 import {
     isFixedRunnerVariable,
     shellAnalysis,
@@ -61,8 +63,10 @@ type Env = Record<string, string>; // name -> EnvVar id (env names are case-sens
 type Lower<T> = Map<string, T>; // lower-cased name -> T (other context keys are case-insensitive)
 type Callee =
     | { kind: "local"; def: Definition }
-    | { kind: "external"; ref: string; id: string }
+    | { kind: "external"; ref: string; id: string; summary?: Summary }
     | { kind: "unresolved" | "dynamic" };
+/** An action summary applied to an external ref: its ActionModel node and the resolution that selected it. */
+type Summary = { id: string; model: ActionModel; res: Extract<ActionResolution, { resolution: "summary" }> };
 type StepInfo = {
     id: string;
     sid: string | null;
@@ -201,6 +205,7 @@ export function githubActions(
     const siteUses = new Map<string, string>(); // site -> the AST node of its `uses` value
     const siteScopes = new Map<string, Scope>(); // invocation site (Step / Job with uses) -> where it is evaluated
     const inheritSites = new Set<string>(); // jobs that call a reusable workflow with `secrets: inherit`
+    const summarised = new Map<string, Summary>(); // external ref (ExternalReference id) -> its applied summary
     // Implicit inputs: values a definition receives from its caller without a declared input (a composite action's
     // caller environment and matrix; a reusable workflow's inherited secrets). def id \0 context \0 name -> node.
     const implicits = new Map<string, { def: Definition; context: string; name: string; id: string }>();
@@ -266,6 +271,8 @@ export function githubActions(
     for (const d of defs) if (d.kind === "action") actionBody(d);
     // 4. Expressions, and what their references resolve to.
     for (const d of defs) expressions(d);
+    // 4a. Value transfers of applied summaries, between the input and output identities that exist.
+    summaryTransfers();
     // 4b. Inline shell scripts: parsed, with their `${{ }}` expressions as interpolations into the command text.
     shellScripts();
     // 4c. Their shell semantics; a composite action's script reads, for each name it does not define, the calling step's
@@ -282,6 +289,18 @@ export function githubActions(
     for (const d of defs) {
         if (d.kind !== "action") continue;
         for (const s of d.steps) {
+            // Phase 7: an inner github-script step's parsed script (keyed by its scalar), per name it reads (R3: its
+            // `with:` keys are INPUT_ variables, not the caller's).
+            const embedded = s.callee?.kind === "external" ? s.callee.summary?.model.embedded : undefined;
+            if (embedded) {
+                const step = g.out(s.id, "DERIVED_FROM")[0].to;
+                const args = v.entries(v.get(step, "with")?.value ?? null);
+                const scalar = args.findLast((x) => x.key?.toLowerCase() === embedded.input)?.value ?? "";
+                const set = new Set(args.flatMap((x) => (x.key === null ? [] : [inputVariable(x.key)])));
+                for (const name of Object.keys(shell.programs?.get(scalar)?.env ?? {}))
+                    if (!isFixedRunnerVariable(name) && !Object.hasOwn(s.env, name) && !set.has(name))
+                        implicit(d, "env", name);
+            }
             if (s.callee?.kind !== "local") continue;
             const set = new Set(
                 [...s.callee.def.callInputs.values(), ...g.out(s.id, "DECLARES").map((e) => e.to)]
@@ -637,9 +656,14 @@ export function githubActions(
             callee = { kind: "external", ref, id: target };
         } else if (/^[^/@\s]+\/[^@\s]+@\S+$/.test(ref)) {
             target = external(kind, ref);
-            callee = { kind: "external", ref, id: target };
+            callee = {
+                kind: "external",
+                ref,
+                id: target,
+                summary: kind === "action" ? summary(target, ref) : undefined,
+            };
         } else target = unresolved(at, site, kind, ref, "not a recognised uses reference");
-        g.addEdge(rel, site, target, { key: ref ?? undefined });
+        g.addEdge(rel, site, target, { key: ref ?? undefined, props: callProps(kind, callee) });
         if (callee.kind === "local") calls.push({ from, to: callee.def, edge: g.edges[g.edges.length - 1], site });
         return callee;
     }
@@ -726,6 +750,73 @@ export function githubActions(
         }
     }
 
+    /** CALLS_ACTION props of an external action: whether a summary applies (which model, version and match), or why
+     * a modelled action stays opaque (an unsupported version). Local and unresolved targets: none. */
+    function callProps(kind: "action" | "workflow", callee: Callee) {
+        if (kind !== "action" || callee.kind !== "external") return undefined;
+        const s = callee.summary;
+        if (s) return { resolution: "summary", model: s.id, version: s.res.version, match: s.res.match };
+        const r = resolveAction(callee.ref);
+        return { resolution: "opaque", reason: r.resolution === "opaque" && r.known ? r.reason : undefined };
+    }
+
+    /** The summary `ref` resolves to, if any: one ActionModel node per (model, version), referred to by the ref's
+     * ExternalReference. Every row it adds carries the summary's provenance (source, model, rule). */
+    function summary(target: string, ref: string): Summary | undefined {
+        const known = summarised.get(target);
+        if (known) return known;
+        const res = resolveAction(ref);
+        if (res.resolution !== "summary") return undefined;
+        const m = res.model;
+        const id = nodeId("ActionModel", LANGUAGE, m.action, m.version);
+        if (!g.nodes.has(id))
+            g.addNode({
+                id,
+                layer: "synthetic",
+                language: LANGUAGE,
+                type: "ActionModel",
+                file: null,
+                name: `${m.action}@${m.version}`,
+                props: {
+                    action: m.action,
+                    version: m.version,
+                    provenance: m.provenance,
+                    manifest: m.manifest,
+                    revisions: m.revisions,
+                    tags: m.tags,
+                    major: m.major,
+                    sources: sources(m).map((x) => ({ id: x.id, cite: x.cite })),
+                    limitations: m.limitations,
+                    unknown: m.unknown.map((u) => `${u.what} (${u.rules.join(", ")})`),
+                    source: "summary",
+                    model: id,
+                    rule: ["RV1"],
+                },
+            });
+        const props = { resolution: "summary", match: res.match, certainty: res.certainty, mutable: res.mutable };
+        g.addEdge("REFERS_TO", target, id, { props: { ...props, source: "summary", model: id, rule: res.rules } });
+        const s = { id, model: m, res };
+        summarised.set(target, s);
+        return s;
+    }
+
+    /** FLOWS_TO input -> output for each transfer of each applied summary whose two identities exist (an input some
+     * site passes, an output some expression reads). Definition level: the sited BINDS_INPUT / BINDS_OUTPUT edges keep
+     * invocations apart in the traversal. A major tag of a once-verified model makes every transfer possible. */
+    function summaryTransfers() {
+        for (const [ref, s] of summarised)
+            for (const t of s.model.transfers) {
+                const from = nodeId("ExternalReference", LANGUAGE, ref, "input", t.from.toLowerCase());
+                const to = nodeId("ExternalReference", LANGUAGE, ref, "output", t.to.toLowerCase());
+                if (!g.nodes.has(from) || !g.nodes.has(to)) continue;
+                const certainty = s.res.certainty === "possible" ? "possible" : t.certainty;
+                g.addEdge("FLOWS_TO", from, to, {
+                    key: t.to,
+                    props: { kind: t.kind, certainty, via: "summary", source: "summary", model: s.id, rule: t.rules },
+                });
+            }
+    }
+
     /** A site's output of an external callee, created when referenced: its identity, not its value. */
     function externalOutput(site: string, callee: { ref: string; id: string }, name: string) {
         const k = `${site}\0${name.toLowerCase()}`;
@@ -758,7 +849,11 @@ export function githubActions(
     }
 
     /** An input or output of an external action / workflow, by name: an identity DECLARED by its ExternalReference. */
-    function externalMember(callee: { ref: string; id: string }, member: "input" | "output", name: string) {
+    function externalMember(
+        callee: { ref: string; id: string; summary?: Summary },
+        member: "input" | "output",
+        name: string
+    ) {
         const id = nodeId("ExternalReference", LANGUAGE, callee.id, member, name.toLowerCase());
         if (!g.nodes.has(id)) {
             g.addNode({
@@ -768,11 +863,50 @@ export function githubActions(
                 type: "ExternalReference",
                 file: null,
                 name,
-                props: { kind: member, of: callee.ref },
+                props: {
+                    kind: member,
+                    of: callee.ref,
+                    ...(callee.summary && documented(callee.summary, member, name)),
+                },
             });
             g.addEdge("DECLARES", callee.id, id, { key: name });
         }
         return id;
+    }
+
+    /** What a summary says about an input or output of its action (inputs and outputs match case-insensitively, as
+     * the runner's do): the model, its role or value semantics and the rules. A name the model does not declare: an
+     * undeclared input is passed with a warning (R4); an undeclared output is written only by code the summary does
+     * not model (a github-script script, GS7), if at all. */
+    function documented(s: Summary, member: "input" | "output", name: string) {
+        const lower = name.toLowerCase();
+        if (member === "input") {
+            const i = s.model.inputs.find((x) => x.name.toLowerCase() === lower);
+            return i
+                ? {
+                      model: s.id,
+                      role: i.role,
+                      does: i.does,
+                      default: i.default,
+                      fallback: i.fallback,
+                      possible: i.possible,
+                      rule: i.rules,
+                      // D5: a default is the manifest's (action.yml), whatever rules the behaviour cites.
+                      manifest: i.rules.length && i.default === undefined ? undefined : s.model.manifest,
+                  }
+                : { model: s.id, declared: false, rule: ["R4"] };
+        }
+        const o = s.model.outputs.find((x) => x.name.toLowerCase() === lower);
+        return o
+            ? {
+                  model: s.id,
+                  value: o.value,
+                  does: o.does,
+                  possible: o.possible,
+                  rule: o.rules,
+                  manifest: o.rules.length ? undefined : s.model.manifest,
+              }
+            : { model: s.id, declared: false, value: "unknown", rule: s.model.embedded ? ["GS7"] : [] };
     }
 
     function unresolved(from: string, site: string, kind: string, ref: string | null, reason: string) {

@@ -2,6 +2,7 @@
 // relationship tables (see schema.ts). Loading uses COPY from batched UNWIND parameters, as TaintWire does.
 import { existsSync, rmSync } from "node:fs";
 import lbug from "@ladybugdb/core";
+import { ACTION_MODELS } from "./actions/registry.js";
 import { SHELL_PARSER } from "./bash/version.js";
 import { JS_PARSER } from "./javascript/version.js";
 import type { Graph } from "./graph.js";
@@ -84,6 +85,7 @@ export class GraphDb {
                     schemaVersion: SCHEMA_VERSION,
                     shellParser: SHELL_PARSER,
                     jsParser: JS_PARSER,
+                    actionModels: ACTION_MODELS,
                 }).map(([key, value]) => ({
                     key,
                     value: String(value),

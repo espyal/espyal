@@ -14,8 +14,11 @@ environment, `${{ }}` interpolations and the scripts they run (`bash x.sh`, `./x
 (GITHUB_ENV / GITHUB_OUTPUT records, files, artifacts, caches) is modelled as versioned resources. Repository JavaScript
 (`.js`, `.mjs`, `.cjs`, node-shebang scripts) is parsed with @babel/parser into native ASTs with scopes, calls, modules
 and data flow; local JavaScript actions (`runs.using: node*`) and `node f.js` runs from shell scripts are bound to their
-inputs, arguments and environment, and `@actions/core` / `fs` / `process` effects reach the runner model. Nothing
-analysed is executed. It does not detect vulnerabilities yet.
+inputs, arguments and environment, and `@actions/core` / `fs` / `process` effects reach the runner model. A registry
+of source-cited action summaries models `actions/github-script` (whose inline `script:` is parsed as JavaScript),
+`actions/checkout`, the artifact actions and `actions/cache` at verified versions only; every row a summary adds is
+marked `source: "summary"`, and every other external action stays opaque. Nothing analysed is executed. It does not
+detect vulnerabilities yet.
 
 ## Install
 

@@ -6,13 +6,18 @@
 // the research notes (phase5-runner-semantics.md, question Qn) at actions/runner b48fb9722f7a73c5ccdc6701d795c34c4158d81f
 // and says whether the docs state it (documented) or only the runner code shows it (implementation).
 // Nothing here knows a frontend language: it reads the GitHub Actions graph and the interface data.
+import { posix } from "node:path";
+import { jsEffect, mayWrite } from "../../actions/effects.js";
+import { MODELS } from "../../actions/registry.js";
+import type { ResourceModel } from "../../actions/types.js";
 import type { Graph, Loc } from "../../graph.js";
 import { nodeId, type EdgeRow, type Rel } from "../../schema.js";
 import { YamlView } from "../../yaml/view.js";
 import type { FlowKind } from "../dataflow.js";
-import type { EnvRead, ResourceOperation, Segment } from "./interface.js";
+import type { EnvRead, PathRef, ResourceOperation, Segment } from "./interface.js";
 
 const LANGUAGE = "github-actions";
+const NV1 = "a major tag of a model verified at one commit only: the tag may name another commit (NV1)";
 /** A piece of written text tagged with the operation (index into the step's list for its file) that wrote it. */
 type Tagged = Segment & { op?: number };
 type Value = { value: string; kind?: FlowKind; op?: number; delimited?: true };
@@ -39,6 +44,18 @@ type StepInfo = {
 /** A version visible to later steps of its owner (Job or Action), from step `index` on (exclusive). */
 type Entry = { name: string; version: string; index: number; kills: boolean; certainty: string };
 type Line = { segs: Tagged[]; ops: number[] };
+/** A checkout's version of the workspace tree under its destination (Phase 7, actions/checkout). */
+type Checkout = {
+    job: string;
+    index: number; // its job step
+    dest: string | null; // workspace-relative destination (null: not static)
+    v: string;
+    model: string;
+    rule: string[];
+    snapshot: "assumed" | "not-assumed";
+    ref: string | null;
+    repository: string | null;
+};
 
 /** Lines of written text: static newlines split; a dynamic segment stays inside its line. Each line lists the
  * operations that wrote into it or ended it. */
@@ -229,7 +246,7 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
         scope: string,
         name: string | null,
         key: string,
-        more: { base?: string; reason?: string; basis?: string } = {}
+        more: Record<string, unknown> & { base?: string } = {}
     ) => {
         const id = nodeId("RunnerResource", LANGUAGE, kind, scope, more.base ?? "", name ?? key);
         if (!g.nodes.has(id)) {
@@ -440,7 +457,7 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
                     reason: blocked
                         ? "NODE_OPTIONS cannot be set through GITHUB_ENV (runner block list)"
                         : kind === "state"
-                          ? g.out(stepId, "EXECUTES").length
+                          ? runs(stepId)
                               ? `STATE_${r.name ?? "<name>"} is visible only to the same action's pre/post (not modelled)`
                               : `STATE_${r.name ?? "<name>"} is visible only to the same action's later stages (its post entry)`
                           : post
@@ -525,8 +542,10 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
     };
     for (const action of callers.keys()) exportAction(action);
     for (const es of timelines.values()) es.sort((a, b) => a.index - b.index);
-    files();
-    artifacts();
+    const trees = new Map<string, { base: string; dir: string }>(); // file resource of a file set (`dir/**`) -> its dir
+    const { extra, checkouts: placed } = summaries();
+    files(extra);
+    checkouts(placed);
     for (const list of resources.values()) {
         // Env versions in step order (a composite action's returning versions are made after the job's own).
         const at = (x: string) => steps.get(g.props(x).after as string)?.index ?? -1;
@@ -541,9 +560,9 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
         for (const co of out.co) setProps(co, { opaque: false });
         if (out.unknown)
             for (const e of g.out(stepId, "DECLARES"))
-                if (g.props(e.to).provider === (g.out(stepId, "EXECUTES").length ? "command" : "callee"))
-                    setProps(e.to, { unknownWriters: true });
+                if (g.props(e.to).provider === provider(stepId)) setProps(e.to, { unknownWriters: true });
     }
+    programOutputs();
 
     // ---- reads ----
     for (const r of reads) {
@@ -588,10 +607,13 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
     }
 
     /** A read of NAME: the versions that reach it in its job or action, and in a composite action the caller's. */
-    function read(r: EnvRead & { index: number; st: StepInfo | null; owner?: string; bound: string[] }) {
+    function read(
+        r: EnvRead & { index: number; st: StepInfo | null; owner?: string; bound: string[]; ownEnv?: boolean }
+    ) {
         const owner = r.st?.owner ?? r.owner!;
-        // Q3 (implementation: StepsRunner.cs 108-129): the reading step's own env: beats GITHUB_ENV.
-        if (r.st?.env.has(r.name)) return;
+        // Q3 (implementation: StepsRunner.cs 108-129): the reading step's own env: beats GITHUB_ENV, except for the
+        // expressions of that env: itself, which are evaluated against the env context before the step's env applies.
+        if (r.st?.env.has(r.name) && !r.ownEnv) return;
         const reader = r.reader ?? r.node;
         const sites = callers.get(owner) ?? [];
         // Q4 (implementation: CompositeActionHandler.cs 268-283): the calling step's own env: wins inside the action.
@@ -685,6 +707,9 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
             if (!owner) continue;
             const st = steps.get(owner) ?? null;
             read({
+                // An expression in an entry of the step's own env: (Phase 7 Stage 5 fix, HIS-INJ03-001).
+                ownEnv:
+                    !!at && g.node(at).type === "EnvVar" && up.some((x) => x.from === owner && x.rel === "DECLARES"),
                 node: e.from,
                 name,
                 context: { step: st?.id ?? owner, job: null },
@@ -714,9 +739,9 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
      * resource per operation, which reaches no other operation. Loops are not iterated for files (a write late in a
      * loop body does not reach a read earlier in it).
      */
-    function files() {
+    function files(extra: ResourceOperation[]) {
         const own = new Map<string, ResourceOperation[]>();
-        for (const o of ops)
+        for (const o of [...ops, ...extra])
             if (o.path.base !== "runner-file" && steps.has(o.context.step)) push(own, o.context.step, o);
         for (const list of own.values()) list.sort((a, b) => a.order - b.order || cmp(a.node, b.node));
         for (const [job, list] of owned) {
@@ -739,12 +764,13 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
                     add(op, { chain: chainOf(op), cond: s.cond, at: s.index, always: s.always });
                 for (const t of owned.get(calls.get(s.id) ?? "") ?? [])
                     for (const op of own.get(t.id) ?? [])
-                        add(op, {
-                            chain: chainOf(op, s.id),
-                            cond: s.cond || t.cond,
-                            at: s.index,
-                            always: s.always || t.always,
-                        });
+                        if (!op.caller || op.caller === s.id)
+                            add(op, {
+                                chain: chainOf(op, s.id),
+                                cond: s.cond || t.cond,
+                                at: s.index,
+                                always: s.always || t.always,
+                            });
             }
             events.push(...late.flat());
             // Resource -> the versions that may hold now; id "": the content at job start (made when first seen).
@@ -763,15 +789,58 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
                 );
                 return live.get(res)!;
             };
+            /** Phase 7: the files of the job under `dir` (an artifact upload, a cache save), as they are now: each
+             * file and file set the job's operations touched so far, one list of alternatives per file. (The set's
+             * own versions: its resource's.) */
+            const inside = (self: string, base: PathRef["base"], dir: string, op: ResourceOperation) =>
+                [...live.keys()].flatMap((r) => {
+                    const t = trees.get(r);
+                    const name = t?.dir ?? g.node(r).name!;
+                    if (r === self || g.props(r).base !== base || !under(name, dir)) return [];
+                    // UA1 / UA8: hidden files and directories are not uploaded unless include-hidden-files.
+                    if (
+                        op.summary?.hidden === false &&
+                        isHidden(rel(name, dir) === "." ? posix.basename(name) : rel(name, dir))
+                    )
+                        return [];
+                    return [current(r, { ...op, path: { base, text: name, tree: t ? true : undefined } })];
+                });
+            /** Phase 7: what file sets written (a download, a cache restore) after the file's own latest write may
+             * hold at `name`: more alternatives for its content. */
+            const covering = (self: string, base: string, name: string, own: Live[]) => {
+                const latest = Math.max(-1, ...own.map((x) => x.n));
+                return trees.size
+                    ? [...live.entries()].flatMap(([r, xs]) => {
+                          const t = trees.get(r);
+                          return t && r !== self && t.base === base && under(name, t.dir)
+                              ? xs.filter((x) => x.n > latest)
+                              : [];
+                      })
+                    : [];
+            };
             for (const [n, { op, chain, cond, at, always }] of events.entries()) {
-                const { base, text, reason } = op.path;
-                const name = base === "unknown" ? null : text;
+                const { base, text, reason, tree } = op.path;
+                const name = base === "unknown" ? null : tree ? treeName(text!) : text;
                 const key = `${op.node}\0${chain.join(",")}`;
-                const res = resource("file", job, name, key, { base, reason });
+                // Rows of an action summary (Phase 7) carry its provenance; their nodes are per invocation already
+                // (the artifact / cache version, the calling step's Argument), so their flows need no call tags.
+                const prov = op.summary ? { source: "summary", model: op.summary.model, rule: op.summary.rule } : {};
+                const res = resource("file", job, name, key, { base, reason, ...prov });
+                if (tree && name !== null) trees.set(res, { base, dir: text! });
+                const from = op.summary?.from;
+                // A joined version keeps the props its producers share (one producer: all of them, as before).
+                const shared = from
+                    ? Object.fromEntries(
+                          Object.entries(from[0].props).filter(([k, x]) => from.every((s) => s.props[k] === x))
+                      )
+                    : {};
+                const more = { ...op.summary?.props, ...shared };
+                const channel = op.summary?.channel ?? "file";
+                const tagged = (call: "enter" | "exit") => (op.summary ? {} : tag(call, chain));
                 const certainty = op.conditional ? "possible" : cond ? "conditional" : "definite";
                 const weak = (xs: Live[], x: Live) => (xs.length > 1 || x.n < wild ? "possible" : x.certainty);
                 if (op.kind === "read") {
-                    const seen: Live[] =
+                    const own: Live[] =
                         name === null
                             ? [
                                   {
@@ -795,30 +864,64 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
                                   ...current(res, op),
                                   ...(always ? (replaced.get(res) ?? []).filter((x) => x.by !== at) : []),
                               ];
-                    for (const x of seen) {
-                        g.addEdge("READS", op.node, x.id, { key: name ?? undefined, props: { access: op.node } });
-                        if (op.flows !== false)
-                            flow(x.id, op.node, {
-                                kind: "value",
-                                certainty: weak(seen, x),
-                                via: "FILE",
-                                channel: "file",
-                                ...tag("enter", chain),
+                    // Alternatives of one content; a file set's read (tree) takes every file under it, each its own.
+                    const groups =
+                        name === null
+                            ? [own]
+                            : tree
+                              ? [own, ...inside(res, base, text!, op)]
+                              : [[...own, ...covering(res, base, text!, own)]];
+                    for (const seen of groups)
+                        for (const x of seen) {
+                            // A version a summary wrote (a download's, a restore's file) makes the read summary-derived.
+                            const by = g.props(x.id);
+                            const from =
+                                op.summary || by.source !== "summary"
+                                    ? prov
+                                    : { source: "summary", model: by.model, rule: by.rule };
+                            g.addEdge("READS", op.reader ?? op.node, x.id, {
+                                key: name ?? undefined,
+                                props: { access: op.node, ...from },
                             });
-                    }
+                            if (op.flows !== false)
+                                flow(x.id, op.node, {
+                                    kind: "value",
+                                    certainty: op.summary?.possible ? "possible" : weak(seen, x),
+                                    via: "FILE",
+                                    channel,
+                                    ...tagged("enter"),
+                                    ...from,
+                                });
+                        }
                     continue;
                 }
                 // Known content: the text's structure (the frontend leaves an opaque command's output undefined).
-                const v = version(res, op, "", { name, known: op.content !== undefined }, { certainty }, chain);
+                const v = version(
+                    res,
+                    op,
+                    "",
+                    { name, known: op.content !== undefined },
+                    { certainty, ...prov, ...more },
+                    chain
+                );
                 const append = op.kind === "append";
-                flow(op.value ?? op.node, v, {
-                    kind: append ? "interpolate" : "value",
-                    certainty,
-                    via: "FILE",
-                    channel: "file",
-                    ...tag("exit", chain),
+                if (op.flows !== false)
+                    for (const s of from ?? [{ value: op.value ?? op.node, props: {} }])
+                        flow(s.value, v, {
+                            kind: op.summary?.kind ?? (append ? "interpolate" : "value"),
+                            // Several producers: each is one alternative of the content.
+                            certainty: from && from.length > 1 ? "possible" : certainty,
+                            via: "FILE",
+                            channel,
+                            ...tagged("exit"),
+                            ...prov,
+                            ...more,
+                            ...s.props,
+                        });
+                g.addEdge("WRITES", op.node, v, {
+                    key: name ?? undefined,
+                    props: { kind: op.kind, channel: "file", ...prov },
                 });
-                g.addEdge("WRITES", op.node, v, { key: name ?? undefined, props: { kind: op.kind, channel: "file" } });
                 if (name === null) {
                     wild = n;
                     continue;
@@ -846,25 +949,17 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
 
     /** The content a file has at job start (read or appended before any write of the job). */
     function initial(res: string, op: ResourceOperation) {
-        const { base, text } = op.path;
+        const { base, text, tree } = op.path;
         const id = nodeId("ResourceVersion", LANGUAGE, res, "initial");
         if (g.nodes.has(id)) return id;
-        let snapshot: string | null = null;
-        if (base === "workspace" && paths.has(text!)) {
-            snapshot = nodeId("File", text!);
-            const repo = nodeId("Repository", "repository");
-            if (!g.nodes.has(snapshot)) {
-                g.addNode({ id: snapshot, layer: "repository", language: null, type: "File", file: text, name: text });
-                if (g.nodes.has(repo)) g.addEdge("CONTAINS", repo, snapshot, { idx: g.out(repo, "CONTAINS").length });
-            }
-        }
+        const snapshot = base === "workspace" && !tree && paths.has(text!) ? snapshotFile(text!) : null;
         g.addNode({
             id,
             layer: "state",
             language: LANGUAGE,
             type: "ResourceVersion",
             file: null,
-            name: text,
+            name: tree ? treeName(text!) : text,
             props: {
                 resource: res,
                 after: null,
@@ -875,14 +970,16 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
                 snapshot,
                 // The workspace holds the repository only after a checkout (VAR GITHUB_WORKSPACE, Q9).
                 assumption: base === "workspace" ? "assumed-checkout" : undefined,
-                reason:
-                    base === "workspace"
-                        ? snapshot
-                            ? undefined
-                            : "not in the repository: absent at job start unless created outside the analysed steps"
-                        : base === "runner-temp"
-                          ? "RUNNER_TEMP is emptied at the start of each job (Q9): the file does not exist yet"
-                          : "outside the workspace: the runner image's file (content not modelled)",
+                reason: tree
+                    ? `files under ${text} at job start, other than those the analysed steps touch: ${base === "workspace" ? "the repository's files there, if any (assumed checkout), or files created outside the analysed steps" : base === "runner-temp" ? "none (RUNNER_TEMP is emptied at the start of each job, Q9)" : "the runner image's (content not modelled)"}`
+                    : base === "workspace"
+                      ? snapshot
+                          ? undefined
+                          : "not in the repository: absent at job start unless created outside the analysed steps"
+                      : base === "runner-temp"
+                        ? "RUNNER_TEMP is emptied at the start of each job (Q9): the file does not exist yet"
+                        : "outside the workspace: the runner image's file (content not modelled)",
+                ...(op.summary ? { source: "summary", model: op.summary.model, rule: op.summary.rule } : {}),
             },
         });
         g.addEdge("DECLARES", res, id, { key: text ?? undefined });
@@ -890,26 +987,33 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
         return id;
     }
 
+    /** The repository snapshot's File at `path` (made here when no frontend parsed it). */
+    function snapshotFile(path: string) {
+        const id = nodeId("File", path);
+        const repo = nodeId("Repository", "repository");
+        if (!g.nodes.has(id)) {
+            g.addNode({ id, layer: "repository", language: null, type: "File", file: path, name: path });
+            if (g.nodes.has(repo)) g.addEdge("CONTAINS", repo, id, { idx: g.out(repo, "CONTAINS").length });
+        }
+        return id;
+    }
+
     /**
-     * Artifacts and caches (Q13; documented actions, `basis: "documented-action"`): actions/upload-artifact and
-     * download-artifact (ART https://docs.github.com/en/actions/concepts/workflows-and-actions/workflow-artifacts, ART-HOW
-     * https://docs.github.com/en/actions/how-tos/writing-workflows/choosing-what-your-workflow-does/storing-and-sharing-data-from-a-workflow:
-     * shared with other jobs of the same workflow run, which wait for the uploading job with `needs`), actions/cache,
-     * cache/save and cache/restore (CACHE https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching:
-     * restored by key in later jobs and runs of the branch or the default branch). Identity and access only: WRITES / READS, no content flow (future work). The
-     * name / key is the static `with:` text, else the resource is symbolic. Omitted artifact names are not given the
-     * action's default (not in the research notes): symbolic. Artifacts are scoped by the Workflow node, so a reusable
-     * workflow's jobs and their caller's do not share them (not modelled); a composite action's use counts at each
-     * calling job step (one level, as env).
+     * Action summaries (Phase 7 Stage 4; rule ids from phase7-action-sources.md): what actions/checkout,
+     * upload-artifact, download-artifact, dawidd6/action-download-artifact and actions/cache (with cache/save and
+     * cache/restore) do to runner resources, only where Stage 2 resolved the step's `uses:` to a summary (CALLS_ACTION
+     * `resolution: "summary"`): an unknown action or an unsupported version gets no resource operation. Artifacts belong
+     * to the workflow run (UA7): scoped by the Workflow node (a reusable workflow's jobs and their caller's do not share
+     * them, not modelled); caches to the Repository (CA11: the service's branch scopes are not modelled); checkouts to
+     * the Job. A composite action's use counts at each calling job step (one level, as env); a cache use once. Returns
+     * the file operations of the summaries, which files() orders with the programs' own: an upload's and a cache save's
+     * reads of the files under their paths (into the artifact / cache version), a download's and a restore's writes
+     * (from the versions they match), checkout's `<path>/.git/config`; and the checkouts, for checkouts(). Rows keep
+     * Phase 5's ids and props where the behaviour is Phase 5's; every other row carries the summary's provenance.
      */
-    function artifacts() {
-        const ACTIONS: [string, "artifact" | "cache", "write" | "read" | "both"][] = [
-            ["actions/upload-artifact@", "artifact", "write"],
-            ["actions/download-artifact@", "artifact", "read"],
-            ["actions/cache@", "cache", "both"],
-            ["actions/cache/save@", "cache", "write"],
-            ["actions/cache/restore@", "cache", "read"],
-        ];
+    function summaries(): { extra: ResourceOperation[]; checkouts: Checkout[] } {
+        const extra: ResourceOperation[] = [];
+        const done: Checkout[] = [];
         const needs = new Map<string, Set<string>>(); // job -> the jobs it needs, transitively
         const needed = (job: string): Set<string> => {
             if (!needs.has(job)) {
@@ -926,133 +1030,886 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
         };
         type Use = {
             st: StepInfo;
-            job: string | null;
-            site?: string;
+            job: string | null; // its job (a cache use: null)
+            site?: string; // the calling job step of a composite action's step
             index: number; // its job step's (for a composite action's step: the calling step's)
             cond: boolean;
-            kind: string;
-            access: string;
-            name: string | null;
-            declared: Record<string, unknown>;
-            otherRun: boolean; // a download with `run-id`: another workflow run's artifacts (ART-HOW)
+            rm: ResourceModel;
+            model: string; // the ActionModel node
+            arg: (k: string) => string | null; // a `with:` scalar's text (`${{ }}` kept verbatim)
+            argNode: (k: string) => string | undefined; // the Argument the step declares for an input
+            possible?: string; // why the model may not hold for the ref (NV1): its rows are possible
         };
         const uses: Use[] = [];
         for (const st of steps.values()) {
-            const ref = g
+            const edge = g
                 .out(st.id, "CALLS_ACTION")
-                .map((e) => g.node(e.to))
-                .find((t) => t.type === "ExternalReference")
-                ?.name?.toLowerCase();
-            const hit = ref && ACTIONS.find(([prefix]) => ref.startsWith(prefix));
-            if (!hit) continue;
+                .find((e) => (e.props ? JSON.parse(e.props) : {}).resolution === "summary");
+            const call = edge ? JSON.parse(edge.props!) : undefined;
+            const am = call ? g.props(call.model as string) : undefined;
+            const rm = am && MODELS.find((m) => m.action === am.action && m.version === am.version)?.resource;
+            if (!rm) continue;
+            // NV1: a major tag of a model verified at one commit (REFERS_TO certainty possible) may name another commit.
+            const ref = g.out(edge!.to, "REFERS_TO").find((e) => e.to === call.model);
+            const possible = ref && JSON.parse(ref.props ?? "{}").certainty === "possible" ? NV1 : undefined;
             const yaml = g.out(st.id, "DERIVED_FROM")[0].to;
+            const args = v.entries(v.get(yaml, "with")?.value ?? null);
+            // Input names match case-insensitively (R3); the last duplicate key wins, as in YAML loaders.
             const arg = (k: string) => {
-                const x = v.get(v.get(yaml, "with")?.value ?? null, k)?.value ?? null;
+                const x = args.findLast((a) => a.key?.toLowerCase() === k)?.value ?? null;
                 return x && v.isScalar(x) ? v.str(x) : null;
             };
-            const raw = arg(hit[1] === "artifact" ? "name" : "key");
-            const name = raw !== null && !raw.includes("${{") ? raw : null;
-            // Where it runs: its job, or each job step calling its composite action.
+            const argNode = (k: string) =>
+                g.out(st.id, "DECLARES").findLast((e) => e.key?.toLowerCase() === k && g.node(e.to).type === "Argument")
+                    ?.to;
             const at =
                 g.node(st.owner).type === "Job"
                     ? [{ job: st.owner, site: undefined }]
                     : (callers.get(st.owner) ?? [])
                           .filter((s) => g.node(s.owner).type === "Job")
                           .map((s) => ({ job: s.owner, site: s.id }));
-            const declared = {
-                path: arg("path") ?? undefined,
-                "retention-days": arg("retention-days") ?? undefined,
-                "restore-keys": arg("restore-keys") ?? undefined,
-                basis: "documented-action",
-            };
-            for (const { job, site } of hit[1] === "cache" ? [{ job: null, site: undefined }] : at) {
-                const call = site ? steps.get(site)! : undefined;
+            for (const { job, site } of rm.kind === "cache" ? [{ job: null, site: undefined }] : at) {
+                const by = site ? steps.get(site)! : undefined;
                 uses.push({
                     st,
                     job,
                     site,
-                    index: call?.index ?? st.index,
-                    cond: st.cond || !!call?.cond,
-                    kind: hit[1],
-                    access: hit[2],
-                    name,
-                    declared,
-                    otherRun: !!arg("run-id"),
+                    index: by?.index ?? st.index,
+                    cond: st.cond || !!by?.cond,
+                    rm,
+                    model: call.model as string,
+                    arg,
+                    argNode,
+                    possible,
                 });
             }
         }
         const repo = nodeId("Repository", "repository");
         const workflow = (job: string) => incoming(job, "HAS_JOB")[0]?.from ?? job;
-        const written: { u: Use; v: string; res: string }[] = [];
+        const prov = (u: Use, rule: string[]) => ({ source: "summary", model: u.model, rule });
+        const context = (st: StepInfo): ResourceOperation["context"] =>
+            g.node(st.owner).type === "Job"
+                ? { step: st.id, job: st.owner }
+                : { step: st.id, job: null, action: st.owner };
+        /** The step's own position: the Phase 5 operation its artifact / cache version is made for (ids kept). */
+        const own = (u: Use): ResourceOperation => ({
+            node: u.st.id,
+            kind: "write",
+            path: { base: "unknown", text: null },
+            context: { step: u.st.id, job: u.job },
+            order: 0,
+            conditional: false,
+            site: u.site,
+        });
+        /** A workflow's names a reference may use: its `name:`, its file path and file name. */
+        const names = (wf: string) => {
+            const path = String(g.props(wf).path ?? "");
+            return [g.node(wf).name, path, posix.basename(path)].filter((x): x is string => !!x);
+        };
+        const triggers = (wf: string) => g.out(wf, "HAS_TRIGGER").map((e) => ({ id: e.to, name: g.node(e.to).name }));
+        /** The workflows `on.workflow_run.workflows` names (by name). */
+        const runOf = (wf: string) => {
+            const t = triggers(wf).find((x) => x.name === "workflow_run");
+            const pair = t && g.out(t.id, "DERIVED_FROM")[0]?.to;
+            const body = pair ? v.deref(g.out(pair, "HAS_VALUE")[0]?.to ?? null) : null;
+            const w = v.get(body, "workflows")?.value ?? null;
+            return (v.isSeq(w) ? v.items(w).map((i) => v.str(i)) : [v.str(w)]).filter((x): x is string => !!x);
+        };
+        /** The job steps an operation runs at: its job's, or each calling job step of its composite action (`site`). */
+        const positions = (o: ResourceOperation) => {
+            const s = steps.get(o.context.step);
+            if (!s || o.context.stage === "post") return [];
+            return g.node(s.owner).type === "Job"
+                ? [{ job: s.owner, index: s.index, site: undefined, s }]
+                : (callers.get(s.owner) ?? [])
+                      .filter((c) => g.node(c.owner).type === "Job" && (!o.caller || o.caller === c.id))
+                      .map((c) => ({ job: c.owner, index: c.index, site: c.id as string | undefined, s }));
+        };
+
+        // ---- uploads (UA1, UA2, UA7) ----
+        // `text`: the name's text (a template's `${{ }}` parts kept), null when not known; `k`: its position.
+        type Upload = { u: Use; v: string; name: string | null; text: string | null; entries: string[]; k: number };
+        const uploads: Upload[] = [];
+        const byName = new Map<string, Upload[]>(); // static names; the others (template, not known) are `loose`
+        const loose: Upload[] = [];
         for (const u of uses) {
-            if (u.access === "read") continue;
-            const op: ResourceOperation = {
-                node: u.st.id,
-                kind: "write",
-                path: { base: "unknown", text: null },
-                context: { step: u.st.id, job: u.job },
-                order: 0,
-                conditional: false,
-                site: u.site,
-            };
-            const scope = u.kind === "cache" ? repo : workflow(u.job!);
-            const res = resource(u.kind, scope, u.name, `${u.st.id}\0${u.site ?? ""}`, { basis: "documented-action" });
-            const save = u.access === "both";
+            if (u.rm.kind !== "upload") continue;
+            const raw = u.arg("name");
+            // An omitted name is the action.yml default where the version's manifest states it (v7.0.2: `artifact`).
+            const text = raw ?? u.rm.defaultName ?? null;
+            const name = text !== null && !text.includes("${{") ? text : null;
+            const res = resource("artifact", workflow(u.job!), name, `${u.st.id}\0${u.site ?? ""}`, {
+                basis: "documented-action",
+            });
+            const lines = pathLines(u.arg("path"));
             const id = version(
                 res,
-                op,
+                own(u),
                 "",
-                { name: u.name, known: false },
+                { name, known: false },
                 {
-                    ...u.declared,
-                    // actions/cache saves in its post-job step, on a cache miss, when the job succeeds (CACHE).
-                    certainty: save ? "possible" : u.cond ? "conditional" : "definite",
-                    reason: save ? "saved after the job on a cache miss, when the job succeeds" : undefined,
-                    lifecycle: u.kind === "cache" ? "repository-branch" : "run",
+                    path: u.arg("path") ?? undefined,
+                    "retention-days": u.arg("retention-days") ?? undefined,
+                    basis: "documented-action",
+                    certainty: u.possible ? "possible" : u.cond ? "conditional" : "definite",
+                    reason: u.possible,
+                    lifecycle: "run",
+                    defaultName: raw === null && name !== null ? true : undefined,
+                    // D5: the default name is the manifest's (action.yml).
+                    manifest: raw === null && name !== null ? g.props(u.model).manifest : undefined,
+                    ...prov(u, u.rm.rules),
                 }
             );
-            g.addEdge("WRITES", u.st.id, id, { key: u.name ?? undefined, props: { kind: "write", channel: u.kind } });
-            written.push({ u, v: id, res });
-        }
-        for (const u of uses) {
-            if (u.access === "write") continue;
-            for (const w of written) {
-                if (w.u.kind !== u.kind || (u.name !== null && w.u.name !== u.name)) continue;
-                let certainty = "possible";
-                let reason = "cache scope depends on branch and key matching";
-                if (u.kind === "cache") {
-                    if (u.name === null) continue;
-                } else if (u.otherRun) {
-                    // ART-HOW: "from a different workflow or workflow run, you need to supply a token and run
-                    // identifier": an artifact of the same name uploaded by any run of any workflow.
-                    reason = "downloaded from another workflow run (run-id): any run that uploads this name";
-                } else {
-                    if (workflow(w.u.job!) !== workflow(u.job!)) continue;
-                    const same = w.u.job === u.job;
-                    // ART-HOW: a job waits for the uploading job through `needs`; an upload not yet done is unseen.
-                    // In job step order (inside one invocation of a composite action: inner step order).
-                    const first =
-                        w.u.index < u.index ||
-                        (w.u.index === u.index &&
-                            w.u.site === u.site &&
-                            w.u.st.owner === u.st.owner &&
-                            w.u.st.index < u.st.index);
-                    if (same ? !first : needed(w.u.job!).has(u.job!)) continue;
-                    const ordered = same || needed(u.job!).has(w.u.job!);
-                    if (ordered && u.name !== null) certainty = String(g.props(w.v).certainty);
-                    reason =
-                        u.name === null
-                            ? "no static name: any artifact of the run"
-                            : ordered
-                              ? ""
-                              : "the downloading job does not need the uploading job: it may run first";
+            g.addEdge("WRITES", u.st.id, id, {
+                key: name ?? undefined,
+                props: { kind: "write", channel: "artifact", ...prov(u, u.rm.rules) },
+            });
+            // UA2: entry names relative to the root (several paths: their common ancestor; one file given literally:
+            // its directory; else the path), for the files the job's analysed steps touched before the upload. UA1 /
+            // UA8: hidden files are left out unless include-hidden-files (the v4 line: only from v4.4.0, kept).
+            const hidden = u.rm.hiddenFiles === "excluded" && !isTrue(u.arg("include-hidden-files"));
+            const known = lines.every((l) => l.base === lines[0].base && l.base !== "unknown" && l.base !== "absolute");
+            const top = lines.length > 1 ? lca(lines.map((l) => l.text!)) : null;
+            const entries = new Set<string>();
+            for (const l of known ? lines : [])
+                for (const o of ops) {
+                    const m = o.path.text;
+                    if (o.path.base !== l.base || m === null || o.path.tree || !under(m, l.text!)) continue;
+                    // Before the upload: at an earlier job step, or at an earlier inner step of its composite invocation.
+                    const before = (p: ReturnType<typeof positions>[number]) =>
+                        p.job === u.job &&
+                        (p.index < u.index ||
+                            (u.site !== undefined &&
+                                p.site === u.site &&
+                                p.s.owner === u.st.owner &&
+                                p.s.index < u.st.index));
+                    if (!positions(o).some(before)) continue;
+                    const e = top !== null ? rel(m, top) : m === l.text ? posix.basename(m) : rel(m, l.text!);
+                    if (!(hidden && isHidden(e))) entries.add(e);
                 }
+            lines.forEach((l, k) =>
+                extra.push({
+                    node: id,
+                    reader: u.st.id,
+                    kind: "read",
+                    path: treePath(l),
+                    context: context(u.st),
+                    order: k,
+                    conditional: false,
+                    caller: u.site,
+                    summary: {
+                        model: u.model,
+                        rule: u.rm.rules,
+                        channel: "artifact",
+                        hidden: hidden ? false : undefined,
+                        possible: u.possible ? true : undefined,
+                    },
+                })
+            );
+            const up = { u, v: id, name, text, entries: [...entries].sort(), k: uploads.length };
+            uploads.push(up);
+            if (name !== null) push(byName, name, up);
+            else loose.push(up);
+        }
+        const MATCH: Record<string, string> = {
+            "template-compatible":
+                "the upload's name is a template this name may instantiate (its ${{ }} parts: any text)",
+            "unknown-name": "the upload's name is not known (no default name at every tag of its version line)",
+        };
+
+        // ---- downloads (DA1-DA3, DA5, S1.1; DW1, DW5, DW6) ----
+        for (const u of uses) {
+            if (u.rm.kind !== "download") continue;
+            const rm = u.rm;
+            const official = rm.selection === "official";
+            const raw = u.arg("name");
+            const regexp = !official && isTrue(u.arg("name_is_regexp"));
+            const named = !!raw; // a name is given: one artifact into path itself (DA3 / DW6)
+            const name = raw && !raw.includes("${{") && !regexp ? raw : null;
+            const wf = workflow(u.job!);
+            const repoArg = u.arg(official ? "repository" : "repo");
+            const otherRepo = repoArg !== null && !/^\$\{\{\s*github\.repository\s*\}\}$/.test(repoArg.trim());
+            const token = !!u.arg("github-token")?.trim();
+            const runId = u.arg("run-id");
+            // DA5: repository and run-id count only with a non-empty github-token (else this run); DW1: the run the
+            // service search picks (by run_id, or among the runs of `workflow`, by default this workflow's).
+            const external = official ? token && otherRepo : otherRepo;
+            const cross =
+                !official || (token && runId !== null && !/^\$\{\{\s*github\.run_id\s*\}\}$/.test(runId.trim()));
+            type Producer = { w: Upload; certainty: string; match: string; run: "same" | "other" };
+            const found: Producer[] = [];
+            const listed = runOf(wf);
+            // Only the uploads whose names may equal the download's (B2: a template or an unknown name may).
+            const candidates =
+                name === null ? uploads : [...(byName.get(name) ?? []), ...loose].sort((a, b) => a.k - b.k);
+            for (const w of external ? [] : candidates) {
+                const m =
+                    name === null
+                        ? "any-name"
+                        : w.name !== null
+                          ? "name"
+                          : w.text === null
+                            ? "unknown-name"
+                            : compatible(name, w.text)
+                              ? "template-compatible"
+                              : null;
+                if (m === null) continue;
+                const pw = workflow(w.u.job!);
+                // Phase 5: this run's uploads; a job waits for the uploading job through `needs` (an upload not yet done
+                // is unseen); in job step order (inside one invocation of a composite action: inner order).
+                const same = w.u.job === u.job;
+                const first =
+                    w.u.index < u.index ||
+                    (w.u.index === u.index &&
+                        w.u.site === u.site &&
+                        w.u.st.owner === u.st.owner &&
+                        w.u.st.index < u.st.index);
+                const unseen = pw === wf && (same ? !first : needed(w.u.job!).has(u.job!));
+                if (!cross) {
+                    if (pw !== wf || unseen) continue;
+                    const ordered = same || needed(u.job!).has(w.u.job!);
+                    const certainty =
+                        ordered && m === "name" && !u.possible ? String(g.props(w.v).certainty) : "possible";
+                    const reason =
+                        name === null
+                            ? "no static name: any artifact of the run"
+                            : m !== "name"
+                              ? MATCH[m]
+                              : ordered
+                                ? (u.possible ?? "")
+                                : "the downloading job does not need the uploading job: it may run first";
+                    g.addEdge("READS", u.st.id, w.v, {
+                        key: w.name ?? undefined,
+                        props: {
+                            access: u.st.id,
+                            channel: "artifact",
+                            certainty,
+                            reason: reason || undefined,
+                            site: u.site,
+                            // B2: rows Phase 5 never made carry the match and the summary's provenance.
+                            ...(m in MATCH ? { match: m, ...prov(u, rm.rules) } : {}),
+                        },
+                    });
+                    found.push({ w, certainty, match: m, run: "same" });
+                    continue;
+                }
+                const wfArg = u.arg("workflow")?.trim() ?? null;
+                const fixed = !official && wfArg !== null && !wfArg.includes("${{");
+                // Another run: of another workflow (DA5 run-id; dawidd6 run_id or a computed workflow), of the workflow
+                // dawidd6 names, or (dawidd6 with neither) a previous run of this workflow (DW1).
+                const searched = official || wfArg !== null || u.arg("run_id") !== null;
+                // A run id (DA5 run-id, DW1 run_id) or a computed workflow names a run of any workflow of the
+                // repository, this one included (an earlier run of it, or this run itself: then only the uploads this
+                // run has made, as Phase 5 sees them).
+                const byRunId = official || u.arg("run_id") !== null;
+                if (fixed ? !names(pw).includes(wfArg) : !searched && pw !== wf) continue;
+                if (byRunId && unseen) continue;
+                const evidence =
+                    fixed || !searched || names(pw).some((x) => listed.includes(x)) ? "name+workflow" : "name";
+                const match = m === "name" ? evidence : m;
                 g.addEdge("READS", u.st.id, w.v, {
-                    key: w.u.name ?? undefined,
-                    props: { access: u.st.id, channel: u.kind, certainty, reason: reason || undefined, site: u.site },
+                    key: w.name ?? undefined,
+                    props: official
+                        ? {
+                              access: u.st.id,
+                              channel: "artifact",
+                              certainty: "possible",
+                              reason: "downloaded from another workflow run (run-id): any run that uploads this name",
+                              site: u.site,
+                              match,
+                              ...prov(u, ["DA5"]),
+                          }
+                        : {
+                              access: u.st.id,
+                              channel: "artifact",
+                              certainty: "possible",
+                              reason: "from the run the service search picks at run time (DW1)",
+                              site: u.site,
+                              match,
+                              ...prov(u, ["DW1", "DW5"]),
+                          },
+                });
+                found.push({ w, certainty: "possible", match, run: "other" });
+            }
+            const dest = actionPath(u.arg("path"));
+            const p = prov(u, rm.rules);
+            let order = 0;
+            const write = (path: PathRef, from: { value: string; props: Record<string, unknown> }[], cond: boolean) =>
+                extra.push({
+                    node: u.st.id,
+                    kind: "write",
+                    path,
+                    context: context(u.st),
+                    order: order++,
+                    conditional: cond || !!u.possible,
+                    value: from[0].value,
+                    caller: u.site,
+                    summary: {
+                        model: u.model,
+                        rule: rm.rules,
+                        channel: "artifact",
+                        props: u.possible ? { reason: u.possible } : {},
+                        from,
+                    },
+                });
+            if (!found.length) {
+                // No upload the download can see: the files come from an artifact outside the analysed workflows.
+                const res = resource("artifact", wf, name, `${u.st.id}\0${u.site ?? ""}`, { base: "external", ...p });
+                const ext = version(
+                    res,
+                    { ...own(u), kind: "read" },
+                    "external",
+                    { name, known: false },
+                    {
+                        certainty: "possible",
+                        origin: "external",
+                        reason: external
+                            ? "downloaded from another repository"
+                            : name !== null
+                              ? "no upload the download can see in the analysed workflows can have this name"
+                              : "no upload the download can see in the analysed workflows",
+                        ...p,
+                    }
+                );
+                write(treePath(dest), [{ value: ext, props: { origin: "external" } }], false);
+                continue;
+            }
+            const merge = isTrue(u.arg(official ? "merge-multiple" : "merge_multiple"));
+            const skip = !official && isTrue(u.arg("skip_unpack"));
+            // Into `path` itself, or each artifact into path/<artifact name>: DA3 (v8: also when exactly one artifact
+            // matched, unknown here), S1.1 (v4: merge-multiple only from v4.1.0), DW6 (v6 / v2.27.0; v28).
+            const layouts: ("path" | "path/<name>")[] =
+                rm.layout === "v8"
+                    ? named || merge
+                        ? ["path"]
+                        : ["path", "path/<name>"]
+                    : rm.layout === "v4"
+                      ? named
+                          ? ["path"]
+                          : merge
+                            ? ["path", "path/<name>"]
+                            : ["path/<name>"]
+                      : skip || (named && (!regexp || (rm.layout === "dawidd6-v28" && merge)))
+                        ? ["path"]
+                        : ["path/<name>"];
+            // P2: one joined version per destination path, fed by every matched upload (each FLOWS_TO with its own
+            // match), not one per upload: n same-name downloads in a job then leave n versions, not n².
+            const joins = new Map<
+                string,
+                { path: PathRef; cond: boolean; from: { value: string; props: Record<string, unknown> }[] }
+            >();
+            const join = (path: PathRef, value: string, cond: boolean, props: Record<string, unknown>) => {
+                const k = `${path.base}\0${path.text}\0${path.tree ?? ""}\0${path.reason ?? ""}`;
+                const j = joins.get(k) ?? { path, cond: false, from: [] };
+                joins.set(k, j);
+                j.cond ||= cond;
+                j.from.push({ value, props });
+            };
+            for (const f of found)
+                for (const layout of layouts) {
+                    const dir =
+                        dest.base === "unknown"
+                            ? null
+                            : layout === "path"
+                              ? dest.text!
+                              : f.w.name === null
+                                ? null
+                                : posix.join(dest.text!, f.w.name);
+                    const cond =
+                        f.certainty === "possible" || layouts.length > 1 || (layout === "path" && found.length > 1);
+                    const props = { match: f.match, run: f.run, layout };
+                    if (dir === null) {
+                        join(
+                            { base: "unknown", text: null, reason: dest.reason ?? "artifact name not static" },
+                            f.w.v,
+                            cond,
+                            props
+                        );
+                        continue;
+                    }
+                    // The set first: a known file written after it is more specific than the set (covering()).
+                    join({ base: dest.base, text: dir, tree: true }, f.w.v, cond, props);
+                    if (!skip)
+                        for (const e of f.w.entries)
+                            join({ base: dest.base, text: posix.join(dir, e) }, f.w.v, cond, props);
+                }
+            for (const j of joins.values()) write(j.path, j.from, j.cond);
+        }
+
+        // ---- caches (CA2, CA3, CA6, CA7, CA9, CA11, CA12) ----
+        type Saved = { v: string; key: string | null; k: number };
+        const saved: Saved[] = [];
+        for (const u of uses) {
+            if (u.rm.kind !== "cache" || !u.rm.save) continue;
+            const save = u.rm.save;
+            // Identity: the key's text, `${{ }}` parts kept verbatim (a template's values are not known).
+            const key = u.arg("key");
+            const template = key?.includes("${{") ? true : undefined;
+            const res = resource("cache", repo, key, `${u.st.id}\0${u.site ?? ""}`, {
+                basis: "documented-action",
+                ...(template ? { template, ...prov(u, ["CA2"]) } : {}),
+            });
+            const post = save.stage === "post";
+            // CA12: in the default branch's scope, a save is refused for runs of these triggers (read-only access).
+            const wfs =
+                g.node(u.st.owner).type === "Job"
+                    ? [workflow(u.st.owner)]
+                    : (callers.get(u.st.owner) ?? []).map((s) => workflow(s.owner));
+            const refused = [...new Set(wfs.flatMap((w) => triggers(w).map((t) => t.name ?? "")))]
+                .filter((t) => DEFAULT_BRANCH_EVENTS.has(t))
+                .sort();
+            const id = version(
+                res,
+                own(u),
+                "",
+                { name: key, known: false },
+                {
+                    path: u.arg("path") ?? undefined,
+                    "restore-keys": u.arg("restore-keys") ?? undefined,
+                    basis: "documented-action",
+                    certainty: post || u.possible ? "possible" : u.cond ? "conditional" : "definite",
+                    reason:
+                        [post ? "saved after the job on a cache miss, when the job succeeds" : "", u.possible ?? ""]
+                            .filter(Boolean)
+                            .join("; ") || undefined,
+                    lifecycle: "repository-branch",
+                    template,
+                    condition: save.condition,
+                    saveRefusedOn: refused.length ? refused : undefined,
+                    ...prov(u, [...save.rules, ...(refused.length ? ["CA12"] : [])]),
+                }
+            );
+            g.addEdge("WRITES", u.st.id, id, {
+                key: key ?? undefined,
+                props: { kind: "write", channel: "cache", ...prov(u, save.rules) },
+            });
+            pathLines(u.arg("path")).forEach((l, k) =>
+                extra.push({
+                    node: id,
+                    reader: u.st.id,
+                    kind: "read",
+                    path: treePath(l),
+                    context: { ...context(u.st), ...(post ? { stage: "post" as const } : {}) },
+                    order: 100 + k,
+                    conditional: false,
+                    summary: {
+                        model: u.model,
+                        rule: save.rules,
+                        channel: "cache",
+                        possible: u.possible ? true : undefined,
+                    },
+                })
+            );
+            saved.push({ v: id, key, k: saved.length });
+        }
+        // Index (P1): static keys sorted, for the prefix ranges of static restore keys; templates are compared each.
+        const statics = saved
+            .filter((w) => w.key !== null && !w.key.includes("${{"))
+            .sort((a, b) => cmp(a.key!, b.key!));
+        const templates = saved.filter((w) => w.key?.includes("${{"));
+        const prefixed = (x: string) => {
+            let lo = 0;
+            for (let hi = statics.length; lo < hi;) {
+                const mid = (lo + hi) >> 1;
+                if (cmp(statics[mid].key!, x) < 0) lo = mid + 1;
+                else hi = mid;
+            }
+            const out: Saved[] = [];
+            for (let i = lo; i < statics.length && statics[i].key!.startsWith(x); i++) out.push(statics[i]);
+            return out;
+        };
+        const REASON: Record<string, string> = {
+            prefix: "a restore key is a prefix of the saved key (CA2); scope and eviction depend on the service (CA11, CA14)",
+            "same-template":
+                "the same key template (its values are not known): scope and eviction depend on the service (CA11, CA14)",
+            "template-compatible":
+                "a key template whose ${{ }} parts (any text) may make the keys match exactly or as a prefix (CA2); scope and eviction depend on the service (CA11, CA14)",
+        };
+        for (const u of uses) {
+            if (u.rm.kind !== "cache" || !u.rm.restore) continue;
+            const key = u.arg("key");
+            // CA2: the key, then each restore key, matched exactly and then as a prefix.
+            const keys = [key, ...(u.arg("restore-keys") ?? "").split("\n").map((l) => l.trim())].filter(
+                (x): x is string => !!x
+            );
+            const hits: { v: string; match: string }[] = [];
+            const candidates =
+                key === null
+                    ? []
+                    : keys.some((x) => x.includes("${{"))
+                      ? saved
+                      : [...new Set([...keys.flatMap(prefixed), ...templates])].sort((a, b) => a.k - b.k);
+            for (const w of candidates) {
+                if (key === null || w.key === null) continue;
+                // I1: `${{ }}` parts as any text; keys differing only in case never match (server matching not
+                // verified, NV3).
+                const match =
+                    key === w.key
+                        ? key.includes("${{")
+                            ? "same-template"
+                            : "exact-key"
+                        : keys.some((x) => w.key!.startsWith(x))
+                          ? "prefix"
+                          : keys.some((x) => compatible(`${x}\${{}}`, w.key!))
+                            ? "template-compatible"
+                            : null;
+                if (!match) continue;
+                hits.push({ v: w.v, match });
+                g.addEdge("READS", u.st.id, w.v, {
+                    key: w.key,
+                    props:
+                        match === "exact-key"
+                            ? {
+                                  access: u.st.id,
+                                  channel: "cache",
+                                  certainty: "possible",
+                                  reason: "cache scope depends on branch and key matching",
+                                  site: u.site,
+                              }
+                            : {
+                                  access: u.st.id,
+                                  channel: "cache",
+                                  certainty: "possible",
+                                  reason: REASON[match],
+                                  site: u.site,
+                                  match,
+                                  ...prov(u, ["CA2", "CA11"]),
+                              },
                 });
             }
+            if (!hits.length) {
+                // Neither a guaranteed hit nor a guaranteed miss: what the restore writes is not known.
+                const res = resource("cache", repo, null, `${u.st.id}\0restore`, {
+                    base: "unmatched",
+                    ...prov(u, ["CA2"]),
+                });
+                const x = version(
+                    res,
+                    { ...own(u), kind: "read" },
+                    "unmatched",
+                    { name: key, known: false },
+                    {
+                        certainty: "possible",
+                        origin: "cache-unknown",
+                        match: "unknown",
+                        reason: "no saved entry with a comparable key in the analysed workflows",
+                        ...prov(u, ["CA2", "CA11"]),
+                    }
+                );
+                hits.push({ v: x, match: "unknown" });
+            }
+            // P1: one joined version per path, fed by every hit (each FLOWS_TO with its own match), not one per hit.
+            const from = hits.map((h) => ({ value: h.v, props: { match: h.match } }));
+            pathLines(u.arg("path")).forEach((l, order) =>
+                extra.push({
+                    node: u.st.id,
+                    kind: "write",
+                    path: treePath(l),
+                    context: context(u.st),
+                    order,
+                    conditional: true, // a miss (or lookup-only, CA4) writes nothing
+                    value: from[0].value,
+                    summary: {
+                        model: u.model,
+                        rule: u.rm.rules,
+                        channel: "cache",
+                        props: u.possible ? { reason: u.possible } : {},
+                        from,
+                    },
+                })
+            );
         }
+
+        // ---- checkouts (CO1, CO2, CO4-CO6) ----
+        for (const u of uses) {
+            if (u.rm.kind !== "checkout") continue;
+            const repository = u.arg("repository");
+            const ref = u.arg("ref");
+            const r = ref?.trim() ?? "";
+            const self = !repository?.trim() || /^\$\{\{\s*github\.repository\s*\}\}$/.test(repository.trim());
+            // CO2: only the workflow repository without a ref is the triggering commit (the snapshot Phases 4-6 assume).
+            const revision = !self
+                ? "other-repository"
+                : !r
+                  ? "event"
+                  : r.includes("${{")
+                    ? "expression"
+                    : /^[0-9a-f]{40}$/i.test(r)
+                      ? "sha"
+                      : "named-ref";
+            const snapshot = revision === "event" ? "assumed" : "not-assumed";
+            const dest = actionPath(u.arg("path"));
+            const dir = dest.base === "workspace" ? dest.text : null; // CO1: anywhere else, the action fails
+            const p = prov(u, u.rm.rules);
+            const res = resource("checkout", u.job!, dir, `${u.st.id}\0${u.site ?? ""}`, { base: "workspace", ...p });
+            const id = version(
+                res,
+                { ...own(u), path: dest },
+                "",
+                { name: dir, known: false },
+                {
+                    certainty: u.possible ? "possible" : u.cond ? "conditional" : "definite",
+                    repository: repository ?? undefined,
+                    ref: ref ?? undefined,
+                    path: dir ?? undefined,
+                    revision,
+                    snapshot,
+                    reason:
+                        [dir === null ? "destination not static or outside the workspace (CO1)" : "", u.possible ?? ""]
+                            .filter(Boolean)
+                            .join("; ") || undefined,
+                    ...p,
+                }
+            );
+            g.addEdge("WRITES", u.st.id, id, {
+                key: dir ?? undefined,
+                props: { kind: "write", channel: "checkout", ...p },
+            });
+            done.push({
+                job: u.job!,
+                index: u.index,
+                dest: dir,
+                v: id,
+                model: u.model,
+                rule: u.rm.rules,
+                snapshot,
+                ref,
+                repository,
+            });
+            // CO4 / CO5: the token goes into <path>/.git/config and stays there for the job's later steps unless
+            // persist-credentials is false (default true); CO6: the post step removes it. Recorded, never content.
+            // Checkout input-helper.ts:167-168: persisted iff the text upper-cased is TRUE (absent: default true, R2).
+            const persist = u.arg("persist-credentials")?.trim() ?? null;
+            const dynamic = persist?.includes("${{") ?? false;
+            if (dir === null || (persist !== null && !dynamic && persist.toUpperCase() !== "TRUE")) continue;
+            const token = u.argNode("token");
+            const config: PathRef = { base: "workspace", text: posix.join(dir, ".git/config") };
+            extra.push({
+                node: u.st.id,
+                kind: "write",
+                path: config,
+                context: context(u.st),
+                order: 1,
+                conditional: dynamic || !!u.possible,
+                value: token,
+                flows: token ? undefined : false,
+                caller: u.site,
+                summary: {
+                    model: u.model,
+                    rule: ["CO4", "CO5"],
+                    channel: "git-config",
+                    kind: "transform",
+                    props: { token: token ? undefined : "${{ github.token }} (default, R2)" },
+                },
+            });
+            extra.push({
+                node: u.st.id,
+                kind: "write",
+                path: config,
+                context: { ...context(u.st), stage: "post" },
+                order: 2,
+                conditional: false,
+                flows: false,
+                caller: u.site,
+                summary: { model: u.model, rule: ["CO6"], channel: "git-config", props: { credentials: "removed" } },
+            });
+        }
+        return { extra, checkouts: done };
+    }
+
+    /**
+     * What the checkouts put in the workspace (CO1, CO2), additive to Phases 4-6: each initial version of a workspace
+     * file (or file set) of a job under a checkout's destination gets the checkout's version as its origin, which says
+     * whether the content is the snapshot (`revision: event`) or another revision; each script or local action a job
+     * step runs from under a destination after the checkout READS that version (`snapshot`, and for another revision
+     * the reason). A local action or script Phases 4-6 left unresolved under `path: P` (P not the root) of a checkout
+     * of the triggering commit possibly is the repository's file at its path inside P (REFERS_TO, possible); never
+     * when the checkout is of another revision. Nothing is re-resolved; checked-out files are not code that runs here.
+     * Not followed: a composite action's inner steps, shell files run by scripts, github-script `require`.
+     */
+    function checkouts(list: Checkout[]) {
+        if (!list.length) return;
+        const byJob = new Map<string, Checkout[]>();
+        for (const c of list) push(byJob, c.job, c);
+        const depth = (d: string) => (d === "." ? 0 : d.split("/").length);
+        /** The checkouts into the most specific destination holding `path`, before job step `index`. */
+        const effective = (job: string, path: string, index: number) => {
+            const xs = (byJob.get(job) ?? []).filter((c) => c.dest !== null && c.index < index && under(path, c.dest));
+            const best = Math.max(-1, ...xs.map((c) => depth(c.dest!)));
+            return xs.filter((c) => depth(c.dest!) === best);
+        };
+        const prov = (c: Checkout) => ({ source: "summary", model: c.model, rule: c.rule });
+        for (const [res, versions] of resources) {
+            const p = g.props(res);
+            if (p.kind !== "file" || p.base !== "workspace" || !byJob.has(p.scope as string)) continue;
+            const init = nodeId("ResourceVersion", LANGUAGE, res, "initial");
+            if (!versions.includes(init)) continue;
+            const cs = effective(p.scope as string, trees.get(res)?.dir ?? g.node(res).name!, Infinity);
+            // I6: the content at job start is the checkout's, so Phase 5's snapshot assumption no longer holds as such.
+            const other = cs.filter((c) => c.snapshot === "not-assumed");
+            if (other.length) {
+                const all = other.length === cs.length;
+                setProps(init, {
+                    assumption: all ? "not-snapshot" : "possibly-not-snapshot",
+                    checkout: cs.map((c) => g.props(c.v).operation),
+                    ...(all
+                        ? {
+                              snapshot: undefined,
+                              reason: `checked out from ${other.map((c) => c.ref ?? c.repository ?? "another revision").join(" or ")}: that revision's content, if any, not the snapshot`,
+                          }
+                        : {}),
+                });
+            }
+            for (const c of cs)
+                flow(c.v, init, {
+                    kind: "value",
+                    certainty: cs.length > 1 ? "possible" : String(g.props(c.v).certainty),
+                    via: "FILE",
+                    channel: "checkout",
+                    ...prov(c),
+                });
+        }
+        const actionAt = new Map<string, string>(); // directory -> local action definition
+        for (const n of g.nodes.values())
+            if (n.type === "Action" && n.language === LANGUAGE && n.file) actionAt.set(posix.dirname(n.file), n.id);
+        const stepOf = (id: string) => {
+            for (let cur: string | undefined = id, i = 0; cur && i < 64; i++) {
+                if (steps.has(cur)) return steps.get(cur)!;
+                cur = (incoming(cur, "CONTAINS")[0] ?? incoming(cur, "EXECUTES")[0])?.from;
+            }
+            return undefined;
+        };
+        const sites: { site: string; target: string; st: StepInfo }[] = [];
+        for (const e of g.edges) {
+            const t = g.node(e.to);
+            if (e.rel === "CALLS_ACTION" && steps.has(e.from)) {
+                if (t.type === "Action" || (t.type === "UnresolvedReference" && t.name?.startsWith("./")))
+                    sites.push({ site: e.from, target: e.to, st: steps.get(e.from)! });
+            } else if (e.rel === "CALLS_SCRIPT" && (t.type === "File" || t.type === "UnresolvedReference")) {
+                const st = stepOf(e.from);
+                if (st) sites.push({ site: e.from, target: e.to, st });
+            }
+        }
+        const seen = new Set<string>();
+        for (const { site, target, st } of sites) {
+            if (g.node(st.owner).type !== "Job" || !byJob.has(st.owner) || seen.has(`${site}\0${target}`)) continue;
+            seen.add(`${site}\0${target}`);
+            const t = g.node(target);
+            const tp = g.props(target);
+            const path =
+                t.type === "File"
+                    ? t.name
+                    : t.type === "Action"
+                      ? posix.dirname(t.file!)
+                      : tp.kind === "action"
+                        ? posix.normalize(t.name!.slice(2)).replace(/\/$/, "") || "."
+                        : (/^no file (.+) in the repository$/.exec(String(tp.reason))?.[1] ?? null);
+            if (!path || path.startsWith("/") || path === ".." || path.startsWith("../")) continue;
+            const c = effective(st.owner, path, st.index).sort((a, b) => b.index - a.index)[0];
+            if (!c) continue;
+            const inside = rel(path, c.dest!);
+            g.addEdge("READS", site, c.v, {
+                key: inside,
+                props: {
+                    access: target,
+                    path: inside,
+                    snapshot: c.snapshot,
+                    reason:
+                        c.snapshot === "assumed"
+                            ? undefined
+                            : `checked out from ${c.ref ?? c.repository ?? "another revision"}, not the snapshot`,
+                    ...prov(c),
+                },
+            });
+            if (t.type !== "UnresolvedReference" || c.snapshot !== "assumed" || c.dest === ".") continue;
+            // CO1 / CO2: the checkout places the repository's `inside` at P/inside (possible: a step may change it).
+            const to =
+                tp.kind === "action" ? actionAt.get(inside) : paths.has(inside) ? snapshotFile(inside) : undefined;
+            if (to)
+                g.addEdge("REFERS_TO", target, to, {
+                    props: {
+                        resolution: "checkout-path",
+                        certainty: "possible",
+                        checkout: c.v,
+                        path: inside,
+                        ...prov(c),
+                    },
+                });
+        }
+    }
+
+    /** A run step's EXECUTES of its Script (not a github-script step's of its parsed script, Phase 7). */
+    function runs(stepId: string) {
+        return g.out(stepId, "EXECUTES").find((e) => g.node(e.to).type === "Script");
+    }
+    /** Whose outputs a step's records set: its command's, a JavaScript action's (callee) or, for a github-script step
+     * (an external action whose script is analysed, Phase 7 GS7), the external action's. */
+    /** Phase 7 (Stage 5): a github-script step whose script is analysed writes its outputs itself (GS5: result; GS7:
+     * core.setOutput), like a local JavaScript action's program (Phase 6). Phase 2 resolved its `steps.<id>.outputs`
+     * references as external (bound to the action's output identity); an output the script's records write, or one
+     * no part of the step can write, is the program's instead: the binding to the external identity goes and the
+     * reference is exact. The external binding stays for an output the step may still write unseen: by a record whose
+     * name is not static, or through an operation with an unknown effect (actions/effects.ts). */
+    function programOutputs() {
+        let byFile: Map<string, string[]> | null = null;
+        const unknownEffect = (module: string) => {
+            if (!byFile) {
+                byFile = new Map();
+                for (const n of g.nodes.values())
+                    if (n.language === "javascript" && n.file !== null) {
+                        const a = byFile.get(n.file);
+                        if (a) a.push(n.id);
+                        else byFile.set(n.file, [n.id]);
+                    }
+            }
+            // Embedded rows still carry their module's key as `file` here (generate.ts relocates them last).
+            const files = [g.node(module).file!];
+            for (let i = 0; i < files.length; i++)
+                for (const id of byFile.get(files[i]) ?? []) {
+                    const n = g.node(id);
+                    const p = g.props(id);
+                    if (
+                        ["OpaqueCall", "ChildProcess", "FileWrite"].includes(n.type) &&
+                        p.base !== "runner-file" &&
+                        mayWrite(jsEffect({ type: n.type, props: p }), "GITHUB_OUTPUT")
+                    )
+                        return true;
+                    for (const e of g.out(id, "IMPORTS")) {
+                        const m = g.node(e.to);
+                        if (m.type === "Module" && !files.includes(m.file!)) files.push(m.file!);
+                    }
+                }
+            return false;
+        };
+        const drop = new Set<EdgeRow>();
+        for (const st of steps.values()) {
+            const module = g.out(st.id, "EXECUTES").find((e) => e.key === "script")?.to;
+            if (!module || g.node(module).type !== "Module") continue;
+            const out = outputs.get(st.id);
+            let unseen: boolean | null = null;
+            for (const e of g.out(st.id, "DECLARES")) {
+                const co = e.to;
+                const binds = incoming(co, "BINDS_OUTPUT");
+                if (g.node(co).type !== "CallOutput" || !binds.length) continue;
+                if (!out?.co.has(co)) {
+                    unseen ??= !!out?.unknown || unknownEffect(module);
+                    if (unseen) continue;
+                }
+                for (const b of binds) drop.add(b);
+                for (const f of incoming(co, "FLOWS_TO")) if (binds.some((b) => b.from === f.from)) drop.add(f);
+                for (const r of [...incoming(co, "REFERS_TO"), ...incoming(co, "READS")]) {
+                    const p = JSON.parse(r.props ?? "{}");
+                    if (p.resolution === "external") r.props = JSON.stringify({ ...p, resolution: "exact" });
+                }
+                setProps(co, { program: "analysed" });
+            }
+        }
+        if (drop.size) g.removeEdges(drop);
+    }
+
+    function provider(stepId: string) {
+        if (runs(stepId)) return "command";
+        return g.out(stepId, "EXECUTES").some((e) => e.key === "script") ? "external" : "callee";
     }
 
     /** The output `name` of a run step: the CallOutput Phase 2 created for a reference, else a new one. For a step that
@@ -1061,11 +1918,11 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
      * are readable, FileCommandManager.cs 328-351). */
     function commandOutput(s: StepInfo, name: string) {
         const lower = name.toLowerCase();
-        const [exec] = g.out(s.id, "EXECUTES");
-        const provider = exec ? "command" : "callee";
+        const exec = runs(s.id);
+        const kind = provider(s.id);
         const known = g
             .out(s.id, "DECLARES")
-            .find((e) => g.props(e.to).provider === provider && g.node(e.to).name?.toLowerCase() === lower);
+            .find((e) => g.props(e.to).provider === kind && g.node(e.to).name?.toLowerCase() === lower);
         if (known) return known.to;
         if (!exec) {
             const yaml = g.out(s.id, "DERIVED_FROM")[0].to;
@@ -1078,7 +1935,7 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
                 file: g.node(uses).file,
                 loc: loc(uses),
                 name,
-                props: { provider, declared: false },
+                props: { provider: kind, declared: false },
             });
             g.addEdge("DERIVED_FROM", id, uses);
             g.addEdge("DECLARES", s.id, id, { key: name });
@@ -1123,3 +1980,90 @@ function push<T>(m: Map<string, T[]>, k: string, x: T) {
     else m.set(k, [x]);
 }
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+// Paths of action inputs (Phase 7).
+/** The file resource name of the files under `dir` (a file set: an artifact's, a cache's, a download destination). */
+const treeName = (dir: string) => (dir === "." ? "**" : `${dir}/**`);
+const under = (name: string, dir: string) => dir === "." || name === dir || name.startsWith(`${dir}/`);
+const rel = (name: string, dir: string) => (dir === "." ? name : name === dir ? "." : name.slice(dir.length + 1));
+/** The least common ancestor directory of relative paths (UA2). */
+function lca(dirs: string[]) {
+    const parts = dirs.map((d) => (d === "." ? [] : d.split("/")));
+    const out: string[] = [];
+    for (let i = 0; i < parts[0].length && parts.every((p) => p[i] === parts[0][i]); i++) out.push(parts[0][i]);
+    return out.join("/") || ".";
+}
+/**
+ * A path an action input names: relative to the workspace, the action's working directory (R9: upload UA1, download
+ * DA1 / DW6, cache CA9, checkout CO1); `~` the home directory (DA1, CA9); `${{ runner.temp }}` / `${{ github.workspace }}`
+ * with a static rest; absolute. Other `${{ }}` text, and paths leaving their base, are not static. A glob names every
+ * file under the static directories before its first glob character.
+ */
+function actionPath(raw: string | null): PathRef {
+    let t = raw?.trim() || ".";
+    let base: PathRef["base"] = "workspace";
+    const m = /^\$\{\{\s*(runner\.temp|github\.workspace)\s*\}\}(\/.*)?$/.exec(t);
+    if (m) [base, t] = [m[1] === "runner.temp" ? "runner-temp" : "workspace", m[2]?.slice(1) || "."];
+    else if (/^~(\/|$)/.test(t)) [base, t] = ["home", t.slice(2) || "."];
+    else if (t.startsWith("/")) base = "absolute";
+    if (t.includes("${{")) return { base: "unknown", text: null, reason: "path not static" };
+    const glob = t.search(/[*?[{]/);
+    if (glob >= 0) t = t.slice(0, glob).replace(/[^/]*$/, "") || ".";
+    const text = posix.normalize(t).replace(/(.)\/$/, "$1");
+    if (base !== "absolute" && (text === ".." || text.startsWith("../")))
+        return { base: "unknown", text: null, reason: `path leaves the ${base} directory` };
+    return { base, text };
+}
+/** The lines of a multi-line path input (UA1, CA9), without `!` exclusions (they do not move the root, UA2). */
+const pathLines = (raw: string | null) =>
+    (raw ?? "")
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l && !l.startsWith("!"))
+        .map(actionPath);
+/** A boolean input as @actions/core getBooleanInput reads it (trimmed; true / True / TRUE; other text fails the step),
+ * the reading of upload-artifact (UA8), download-artifact (DA3) and dawidd6 (DW5, DW6) at the modelled versions. */
+/** Whether some text matches both names or keys, each `${{ }}` part standing for any text (B2, I1). Two patterns of
+ * literal text and wildcards share a text iff their literal heads are prefix-compatible and their tails
+ * suffix-compatible, when both have a wildcard; one static: it matches the other. */
+export function compatible(a: string, b: string): boolean {
+    const parts = (x: string) => x.split(/\$\{\{[\s\S]*?\}\}/);
+    const [pa, pb] = [parts(a), parts(b)];
+    if (pa.length === 1 || pb.length === 1) {
+        const [text, pat] = pa.length === 1 ? [a, pb] : [b, pa];
+        if (pat.length === 1) return a === b;
+        return new RegExp(`^${pat.map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\s\\S]*")}$`).test(text);
+    }
+    const [h1, h2, t1, t2] = [pa[0], pb[0], pa.at(-1)!, pb.at(-1)!];
+    return (h1.startsWith(h2) || h2.startsWith(h1)) && (t1.endsWith(t2) || t2.endsWith(t1));
+}
+const isTrue = (x: string | null) => x !== null && ["true", "True", "TRUE"].includes(x.trim());
+const isHidden = (path: string) => path.split("/").some((x) => x.startsWith(".") && x !== "." && x !== "..");
+const treePath = (p: PathRef): PathRef => (p.base === "unknown" ? p : { base: p.base, text: p.text, tree: true });
+/** CA12 (dependency-caching.md, cache access for low-trust workflow triggers): events whose runs resolve to the default
+ * branch but may not create or overwrite caches there (read-only access; a save fails as a warning). pull_request runs
+ * use the merge ref (unaffected); push, workflow_dispatch, repository_dispatch, delete, registry_package, page_build
+ * and schedule may write. */
+const DEFAULT_BRANCH_EVENTS = new Set([
+    "pull_request_target",
+    "issue_comment",
+    "issues",
+    "workflow_run",
+    "discussion",
+    "discussion_comment",
+    "fork",
+    "gollum",
+    "label",
+    "milestone",
+    "project",
+    "project_card",
+    "project_column",
+    "public",
+    "status",
+    "watch",
+    "check_run",
+    "check_suite",
+    "deployment",
+    "deployment_status",
+    "branch_protection_rule",
+]);

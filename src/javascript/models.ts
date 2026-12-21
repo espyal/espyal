@@ -25,7 +25,25 @@ export type Def = { id: string; kind: FlowKind; value: boolean; certainty?: "pos
 export type Fields = Map<string, Def[]>;
 /** An external API: a Node.js global (`process`, `JSON`) or an imported module specifier (`fs`, `node:path`,
  * `@actions/core`), and the static member path read from it (`["env", "X"]`; `*` for a computed key). */
-export type ApiRef = { base: "global" | "module"; name: string; path: string[]; dyn?: true }; // dyn: a direct eval may shadow the global
+export type ApiRef = { base: "global" | "module" | "wrapper"; name: string; path: string[]; dyn?: true }; // dyn: a direct eval may shadow the global
+
+/** actions/github-script v9.0.0: the API each wrapper parameter is (GS2). The bundled toolkit is modelled where it
+ * behaves as the Phase 6 models do: @actions/core 1.10.1 (S2.1), the @actions/github 9.1.0 context (S2.2: no refName /
+ * refType), @actions/exec 1.1.1 (S2.3: only line-listener splitting differs, not modelled). `wrapper`: an explicitly
+ * unmodelled API (the API client, GS4; glob and io; the bundle's own require, GS16), never looked up in the models.
+ * `require` is handled as an import where it is called (GS3, GS15). */
+export const WRAPPER_APIS: Record<string, { api: ApiRef; rule: string[] }> = {
+    require: { api: { base: "wrapper", name: "require", path: [] }, rule: ["GS3", "GS15"] },
+    __original_require__: { api: { base: "wrapper", name: "__original_require__", path: [] }, rule: ["GS16"] },
+    github: { api: { base: "wrapper", name: "octokit", path: [] }, rule: ["GS4"] },
+    octokit: { api: { base: "wrapper", name: "octokit", path: [] }, rule: ["GS2", "GS4"] },
+    getOctokit: { api: { base: "wrapper", name: "getOctokit", path: [] }, rule: ["GS2"] },
+    context: { api: { base: "module", name: "@actions/github", path: ["context"] }, rule: ["GS6", "S2.2"] },
+    core: { api: { base: "module", name: "@actions/core", path: [] }, rule: ["GS7", "S2.1"] },
+    exec: { api: { base: "module", name: "@actions/exec", path: [] }, rule: ["GS7", "S2.3"] },
+    glob: { api: { base: "wrapper", name: "@actions/glob", path: [] }, rule: ["GS7"] },
+    io: { api: { base: "wrapper", name: "@actions/io", path: [] }, rule: ["GS7"] },
+};
 
 export type FlowProps = {
     kind: FlowKind;

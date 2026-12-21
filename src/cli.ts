@@ -98,6 +98,11 @@ graph
             console.log(
                 `bindings: ${x.bindings.inputs} input, ${x.bindings.outputs} output, at ${x.bindings.sites} invocation site(s)`
             );
+            const ac = s.actions;
+            console.log(
+                `external actions: ${ac.summary} summarised, ${ac.opaque} opaque (${ac.unsupported} at an unsupported version)`
+            );
+            for (const [k, n] of Object.entries(ac.byModel)) row(n, k);
             const f = s.flows;
             console.log(
                 `\ndata flow: ${f.flows} FLOWS_TO, ${s.relationships.READS} READS, ${s.relationships.WRITES} WRITES`

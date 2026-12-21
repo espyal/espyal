@@ -1310,8 +1310,13 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
             evaluates?: true;
             code?: string; // what an interpreter runs instead of a file operand (node: inline code, stdin, --test …)
             preload?: string[]; // node --require / --import modules, loaded before the script (not bound)
+            viaBuiltin?: true; // run through the `builtin` wrapper (a builtin of bash only: the effect model needs it)
         };
         function classify(words: (string | null)[]): Classified {
+            const k = classifyWord(words);
+            return words.slice(0, k.at).includes("builtin") ? { ...k, viaBuiltin: true } : k;
+        }
+        function classifyWord(words: (string | null)[]): Classified {
             let at = 0;
             // Wrappers run the next word as the command (their options and `NAME=value` words skipped).
             while (at < words.length - 1 && WRAPPERS.has(words[at] ?? "") && !/^-[vV]$/.test(words[at + 1] ?? "")) {
@@ -1422,6 +1427,7 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
                     evaluates: k.evaluates,
                     code: k.code,
                     preload: k.preload,
+                    viaBuiltin: k.viaBuiltin,
                     cwd,
                 },
                 k.name ?? undefined

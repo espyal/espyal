@@ -21,3 +21,5 @@ export {
 } from "./bash/semantics.js";
 export { FlowGraph, type Boundary, type FlowPath, type TraceOptions, type TraceResult } from "./flow.js";
 export { exportGraph, inspect, stats, toDot } from "./commands.js";
+export { MODELS, resolveAction } from "./actions/registry.js";
+export type { ActionModel, ActionResolution } from "./actions/types.js";

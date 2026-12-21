@@ -45,7 +45,7 @@ const where = (n: {
 describe("javascript frontend: parser", () => {
     it("pins the parser and its version", () => {
         expect(JS_PARSER).toBe("@babel/parser 8.0.4");
-        expect(SCHEMA_VERSION).toBe(6);
+        expect(SCHEMA_VERSION).toBe(7);
     });
 });
 
@@ -527,7 +527,7 @@ describe("javascript frontend: discovery and graph integration", () => {
         const db = await GraphDb.open(path);
         try {
             const s = await stats(db, path);
-            expect([s.meta.jsParser, s.meta.schemaVersion]).toEqual(["@babel/parser 8.0.4", "6"]);
+            expect([s.meta.jsParser, s.meta.schemaVersion]).toEqual(["@babel/parser 8.0.4", "7"]);
             expect(s.javascript).toEqual({
                 files: 14,
                 parsed: 13,

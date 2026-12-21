@@ -629,6 +629,8 @@ export function nodeModels(g: Graph) {
             const [head, k, ...rest] = api.base.path;
             if (head !== "context" || k === undefined || rest.length) return null;
             if (k === "payload") return { value: { id: event(), kind: "value", via: "MODEL" } };
+            // S2.2: github-script v9.0.0 bundles @actions/github 9.1.0, whose context has no refName / refType.
+            if ((k === "refName" || k === "refType") && api.module.format === "github-script") return {};
             if (Object.hasOwn(CONTEXT, k))
                 return {
                     value: { id: envNode(api, CONTEXT[k]), kind: /^run/.test(k) ? "transform" : "value", via: "ENV" },

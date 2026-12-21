@@ -14,6 +14,7 @@ import type { Graph } from "../graph.js";
 import type { EnvRead, ExecContext, PathRef } from "../gha/runner/interface.js";
 import type { JsAnalysis } from "./dataflow.js";
 import { importClosures, type JsFileOperation, type JsPathRef } from "./node-models.js";
+import { resultContent } from "./github-script.js";
 
 const LAST = Number.MAX_SAFE_INTEGER;
 
@@ -99,11 +100,15 @@ export function jsRunnerOperations(
         if (e.rel === "HAS_STEP") ownerOf.set(e.to, e.from);
     }
     for (const e of g.edges) {
-        if (e.rel !== "EXECUTES" || g.node(e.from).type !== "Action" || g.node(e.to).type !== "Module") continue;
+        if (e.rel !== "EXECUTES" || g.node(e.to).type !== "Module") continue;
+        // A local action's entries, or the script of a github-script step (Phase 7: run by that step, GS12; its
+        // working directory GITHUB_WORKSPACE, R9).
+        const script = e.key === "script" && g.node(e.from).type === "Step";
+        if (!script && g.node(e.from).type !== "Action") continue;
         if (JSON.parse(e.props ?? "{}").run === false) continue; // `pre` of a local action (J1: not run)
         const entry = fileOf.get(e.to)!;
         const post = e.key === "post";
-        for (const step of callers.get(e.from) ?? []) {
+        for (const step of script ? [e.from] : (callers.get(e.from) ?? [])) {
             const owner = g.node(ownerOf.get(step)!);
             const context: ExecContext = {
                 ...(owner.type === "Job" ? { step, job: owner.id } : { step, job: null, action: owner.id }),
@@ -112,6 +117,22 @@ export function jsRunnerOperations(
             // J1 (ActionRunner.cs 113-137, StepsRunner.cs 71-74): post runs at job end, under post-if (default
             // always()), also after main failed: its operations may or may not happen.
             emit(entry, { context, sites: [step], dir: "", conditional: post, key: post ? [LAST] : [] });
+            // GS5: after the script, the wrapper writes its encoded result with core.setOutput('result', …) (R11).
+            const result = script
+                ? resultContent(g, js.modules.find((m) => m.module === e.to)!.semantics.root.id)
+                : null;
+            if (result)
+                ops.push({
+                    node: result.node,
+                    kind: "append",
+                    path: { base: "runner-file", text: "GITHUB_OUTPUT" },
+                    context,
+                    order: 0,
+                    conditional: false,
+                    content: result.content,
+                    site: step,
+                    key: [LAST, LAST],
+                });
             // J3: the process's environment, for the runner layer (GITHUB_ENV versions, STATE_ in post). Inputs it
             // reads as INPUT_ (bound to the Input / Argument, J2) are not the env context's.
             for (const file of closures.get(entry) ?? [])

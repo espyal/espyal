@@ -60,6 +60,18 @@ export class Graph {
         out.push(row);
     }
 
+    /** Remove these edges (a later pass revising a binding an earlier pass made). */
+    removeEdges(drop: ReadonlySet<EdgeRow>) {
+        let k = 0;
+        for (const e of this.edges) if (!drop.has(e)) this.edges[k++] = e;
+        this.edges.length = k;
+        for (const [id, list] of this.outIndex)
+            this.outIndex.set(
+                id,
+                list.filter((e) => !drop.has(e))
+            );
+    }
+
     /** Outgoing edges of `id`, optionally of one relationship, in insertion order. */
     out(id: string, rel?: Rel): EdgeRow[] {
         const all = this.outIndex.get(id) ?? [];

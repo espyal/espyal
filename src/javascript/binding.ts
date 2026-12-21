@@ -168,64 +168,95 @@ export function bindActions(g: Graph, js: JsAnalysis) {
                     n.props = JSON.stringify({ ...g.props(n.id), actionArgv: true });
 
         // ---- each calling step: undeclared `with:` keys, the step's environment, runner variables ----
-        for (const step of callers.get(action.id) ?? []) {
-            const passed = new Map<string, string>(); // INPUT_ name -> Argument
-            for (const e of g.out(step, "DECLARES"))
-                if (g.node(e.to).type === "Argument" && g.props(e.to).kind === "with")
-                    passed.set(inputVariable(g.node(e.to).name!), e.to);
-            const vars = new Map<string, string>();
-            for (const e of g.edges)
-                if (e.rel === "SCOPES" && e.to === step && g.node(e.from).type === "EnvVar" && g.node(e.from).name)
-                    vars.set(g.node(e.from).name!, e.from);
-            const owner = g.node(ownerOf.get(step)!);
-            if (owner.type === "Action")
-                for (const e of g.out(owner.id, "DECLARES")) {
-                    const d = g.node(e.to);
-                    if (d.type === "ImplicitInput" && g.props(d.id).context === "env" && !vars.has(d.name!))
-                        vars.set(d.name!, d.id);
-                }
-            const site = { call: "enter", site: step };
-            for (const ee of dynamic)
-                for (const [name, arg] of passed)
-                    if (!declared.has(name))
-                        flow(arg, ee, {
-                            kind: "value",
-                            certainty: "possible",
-                            via: "INPUT",
-                            channel: "environment",
-                            ...site,
-                        });
-            for (const ee of entries) {
-                const name = g.node(ee).name!;
-                if (declared.has(name)) continue;
-                const arg = passed.get(name);
-                if (arg) {
+        for (const step of callers.get(action.id) ?? []) bindStep(step, entries, dynamic, declared);
+    }
+    // Phase 7: a step running an actions/github-script script (github-script.ts) gives its process the step's
+    // environment and its `with:` keys as INPUT_ variables (R3; the summary declares no Input nodes), as a local
+    // JavaScript action's caller does (J2, J3: the same runner code, NodeScriptActionHandler.cs).
+    const fileOf = new Map(js.modules.map((m) => [m.module, m.file]));
+    for (const e of g.edges) {
+        if (e.rel !== "EXECUTES" || e.key !== "script" || g.node(e.to).type !== "Module") continue;
+        const files = closures.get(fileOf.get(e.to)!) ?? [];
+        const dynamic = files.flatMap((f) => (anyEnv.has(f) ? [anyEnv.get(f)!] : []));
+        const p = JSON.parse(e.props!);
+        const provenance = { source: p.source, model: p.model, rule: ["R3", "GS12"] };
+        bindStep(
+            e.from,
+            files.flatMap((f) => envOf.get(f) ?? []),
+            dynamic,
+            new Map(),
+            provenance
+        );
+    }
+
+    /** A calling step's undeclared `with:` keys (J2), environment and runner variables (J3) into the entries its
+     * process reads; `provenance`: of a process an action summary runs (github-script). */
+    function bindStep(
+        step: string,
+        entries: string[],
+        dynamic: string[],
+        declared: ReadonlyMap<string, string>,
+        provenance: Record<string, unknown> = {}
+    ) {
+        const passed = new Map<string, string>(); // INPUT_ name -> Argument
+        for (const e of g.out(step, "DECLARES"))
+            if (g.node(e.to).type === "Argument" && g.props(e.to).kind === "with")
+                passed.set(inputVariable(g.node(e.to).name!), e.to);
+        const vars = new Map<string, string>();
+        for (const e of g.edges)
+            if (e.rel === "SCOPES" && e.to === step && g.node(e.from).type === "EnvVar" && g.node(e.from).name)
+                vars.set(g.node(e.from).name!, e.from);
+        const owner = g.node(ownerOf.get(step)!);
+        if (owner.type === "Action")
+            for (const e of g.out(owner.id, "DECLARES")) {
+                const d = g.node(e.to);
+                if (d.type === "ImplicitInput" && g.props(d.id).context === "env" && !vars.has(d.name!))
+                    vars.set(d.name!, d.id);
+            }
+        const site = { call: "enter", site: step };
+        for (const ee of dynamic)
+            for (const [name, arg] of passed)
+                if (!declared.has(name))
                     flow(arg, ee, {
                         kind: "value",
-                        certainty: "definite",
+                        certainty: "possible",
                         via: "INPUT",
                         channel: "environment",
                         ...site,
+                        ...provenance,
                     });
-                    continue;
-                }
-                const sources: [string, string][] = [];
-                if (RUNNER_VARIABLES.has(name)) {
-                    const rv = runnerVariable(name);
-                    if (!g.nodes.has(rv.id)) g.addNode(rv);
-                    sources.push([rv.id, "RUNNER"]);
-                }
-                const decl = vars.get(name);
-                if (decl && !isFixedRunnerVariable(name)) sources.push([decl, "SCOPES"]);
-                for (const [from, via] of sources)
-                    flow(from, ee, {
-                        kind: "value",
-                        certainty: sources.length > 1 ? "possible" : "definite",
-                        via,
-                        channel: "environment",
-                        ...site,
-                    });
+        for (const ee of entries) {
+            const name = g.node(ee).name!;
+            if (declared.has(name)) continue;
+            const arg = passed.get(name);
+            if (arg) {
+                flow(arg, ee, {
+                    kind: "value",
+                    certainty: "definite",
+                    via: "INPUT",
+                    channel: "environment",
+                    ...site,
+                    ...provenance,
+                });
+                continue;
             }
+            const sources: [string, string][] = [];
+            if (RUNNER_VARIABLES.has(name)) {
+                const rv = runnerVariable(name);
+                if (!g.nodes.has(rv.id)) g.addNode(rv);
+                sources.push([rv.id, "RUNNER"]);
+            }
+            const decl = vars.get(name);
+            if (decl && !isFixedRunnerVariable(name)) sources.push([decl, "SCOPES"]);
+            for (const [from, via] of sources)
+                flow(from, ee, {
+                    kind: "value",
+                    certainty: sources.length > 1 ? "possible" : "definite",
+                    via,
+                    channel: "environment",
+                    ...site,
+                    ...provenance,
+                });
         }
     }
 }

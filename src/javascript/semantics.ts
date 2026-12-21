@@ -1,5 +1,6 @@
 // JavaScript semantics (Phase 6, Stage 3) over the Babel AST of each parsed file. Nothing is run. Per file:
-//   - Module (DERIVED_FROM the Program; props.format esm | commonjs);
+//   - Module (DERIVED_FROM the Program; props.format esm | commonjs | github-script: code embedded in a YAML scalar,
+//     Phase 7, whose wrapper parameters are Variables of its script scope, `props.wrapper`, GS2);
 //   - Scope nodes (module/script, function, block, catch, class, static_block): `Module -[CONTAINS]-> root Scope`,
 //     `Scope -[CONTAINS]-> child Scope`, `Scope -[DECLARES {key: name}]-> Variable`. `var` and parameters bind in the
 //     nearest function (or module / static block) scope; let/const/class and function declarations in the scope they
@@ -30,7 +31,7 @@
 import { posix } from "node:path";
 import type { Graph, Loc } from "../graph.js";
 import { nodeId } from "../schema.js";
-import { LANGUAGE, type JsFileResult, type JsNode } from "./frontend.js";
+import { LANGUAGE, siteAt, type JsFileResult, type JsNode } from "./frontend.js";
 import type { ImportKind, Resolver } from "./resolve.js";
 
 export const FUNCTION_TYPES = new Set([
@@ -97,7 +98,8 @@ export type Variable = {
 };
 export type Ref = {
     target: string;
-    resolution: "exact" | "global" | "unresolved" | "dynamic";
+    // interpolation: a `${{ }}` placeholder of embedded code (target: its Interpolation): source text, not a name
+    resolution: "exact" | "global" | "unresolved" | "dynamic" | "interpolation";
     v: Variable | null;
     global: string | null; // the Global's name (also for a dynamic reference without a Variable)
 };
@@ -142,7 +144,7 @@ export type JsModule = {
     id: string;
     file: string;
     fileId: string;
-    format: "esm" | "commonjs";
+    format: "esm" | "commonjs" | "github-script";
     result: JsFileResult;
     root: JsNode;
     kid: (n: JsNode, key: string) => JsNode | null;
@@ -162,6 +164,7 @@ export type JsModule = {
     cjsProps: Map<string, Export>; // `module.exports = {k: v}`: value AST id -> Export k
     cjsWeak: Set<string>; // CommonJS export writes that may not reach importers (conditional, in a function, replaced)
     annexB: Map<string, Variable>; // sloppy block FunctionDeclaration AST id -> the var-scope Variable it also sets
+    wrappers: Map<string, string>; // embedded code: wrapper parameter Variable id -> parameter name (GS2)
 };
 
 const str = (v: unknown) => (typeof v === "string" ? v : null);
@@ -180,6 +183,8 @@ export const locOf = (g: Graph, id: string): Loc => {
 /** A static string of a literal (string, number, template without expressions), else null. */
 export function staticString(m: JsModule, n: JsNode | null): string | null {
     if (!n) return null;
+    // A `${{ }}` site's text is the expression's value, known only at run time (GS8): its placeholder is not text.
+    if (m.result.embedded && siteAt(m.result.embedded.spans, n.start, n.end) >= 0) return null;
     if (n.type === "StringLiteral") return str(n.native.value);
     if (n.type === "NumericLiteral") return String(n.native.value);
     if (n.type === "TemplateLiteral" && !m.kids(n, "expressions").length)
@@ -190,14 +195,18 @@ export function staticString(m: JsModule, n: JsNode | null): string | null {
 export function propertyKey(m: JsModule, p: JsNode): string | null {
     const key = m.kid(p, "key");
     if (!key) return null;
-    if (!p.native.computed && key.type === "Identifier") return str(key.native.name);
+    if (!p.native.computed && key.type === "Identifier") return nameOf(m, key);
     return staticString(m, key);
+}
+/** An identifier's name; null for a `${{ }}` placeholder (GS8: the name is the expression's value, known at run time). */
+function nameOf(m: JsModule, n: JsNode): string | null {
+    return m.result.embedded && siteAt(m.result.embedded.spans, n.start, n.end) >= 0 ? null : str(n.native.name);
 }
 /** The static property name of a member expression (`o.a`, `o["a"]`, `o[0]`), else null. */
 export function memberKey(m: JsModule, n: JsNode): string | null {
     const p = m.kid(n, "property");
     if (!p) return null;
-    if (!n.native.computed) return p.type === "Identifier" ? str(p.native.name) : null;
+    if (!n.native.computed) return p.type === "Identifier" ? nameOf(m, p) : null;
     return staticString(m, p);
 }
 export const isMember = (n: JsNode | null) =>
@@ -288,7 +297,7 @@ export function moduleSemantics(g: Graph, r: JsFileResult): JsModule {
         const v = n.native[key];
         return Array.isArray(v) ? v.map((c) => byNative.get(c) ?? null) : [];
     };
-    const format = root.native.sourceType === "module" ? "esm" : "commonjs";
+    const format = r.embedded?.format ?? (root.native.sourceType === "module" ? "esm" : "commonjs");
     const m: JsModule = {
         id: nodeId("Module", LANGUAGE, root.id),
         file: r.file,
@@ -313,6 +322,7 @@ export function moduleSemantics(g: Graph, r: JsFileResult): JsModule {
         cjsProps: new Map(),
         cjsWeak: new Set(),
         annexB: new Map(),
+        wrappers: new Map(),
     };
     const sem = (type: string, ast: JsNode, id: string, props: Record<string, unknown>, name?: string | null) => {
         g.addNode({
@@ -328,7 +338,8 @@ export function moduleSemantics(g: Graph, r: JsFileResult): JsModule {
         g.addEdge("DERIVED_FROM", id, ast.id);
         return id;
     };
-    sem("Module", root, m.id, { format }, r.file);
+    const e = r.embedded;
+    sem("Module", root, m.id, e ? { format, embedded: true, ...e.props } : { format }, e?.path ?? r.file);
 
     // Scopes and bodies, in pre-order (parents first).
     const isBody = (n: JsNode) =>
@@ -374,9 +385,13 @@ export function moduleSemantics(g: Graph, r: JsFileResult): JsModule {
 
     // Declarations. A name's Variable is its first declaration in the scope (`var x; var x`, a parameter redeclared by
     // `var`); a named function / class expression's own name only if nothing else in its scope declares the name.
+    const interpolated = new Map<string, string>(); // Variable -> the Interpolation that is its name
     const declare = (scope: Scope, ident: JsNode, kind: VarKind) => {
         const name = ident.native.name as string;
-        let v = scope.names.get(name);
+        // A `${{ }}` placeholder in a binding position (GS8): the declared name is the expression's value, known only at
+        // run time. Its own Variable, without a name and out of scope (no read resolves to the placeholder's text).
+        const site = e ? siteAt(e.spans, ident.start, ident.end) : -1;
+        let v = site < 0 ? scope.names.get(name) : undefined;
         if (!v) {
             v = {
                 id: nodeId("Variable", LANGUAGE, ident.id),
@@ -389,11 +404,33 @@ export function moduleSemantics(g: Graph, r: JsFileResult): JsModule {
                 captured: false,
                 mutated: false,
             };
-            scope.names.set(name, v);
+            if (site < 0) scope.names.set(name, v);
+            else interpolated.set(v.id, e!.sites.get(site)!);
             m.variables.push(v);
         }
         m.bindings.set(ident.id, v);
     };
+    const wrapperProps = new Map<string, Record<string, unknown>>();
+    // Embedded code: the wrapper's parameters, declared first in the script scope (GS1, GS2: a `var` of the same name
+    // redeclares the parameter; GS11's SyntaxError for a lexical redeclaration is not reported).
+    for (const [i, p] of (e?.parameters ?? []).entries()) {
+        const scope = m.scopeOf.get(root.id)!;
+        const v: Variable = {
+            id: nodeId("Variable", LANGUAGE, root.id, "wrapper", p.name),
+            name: p.name,
+            kind: "param",
+            scope,
+            decl: root,
+            body: root,
+            exported: false,
+            captured: false,
+            mutated: false,
+        };
+        scope.names.set(p.name, v);
+        m.variables.push(v);
+        m.wrappers.set(v.id, p.name);
+        wrapperProps.set(v.id, { wrapper: true, idx: i, binding: p.binding, ...summaryOf(e!, ["GS2"]) });
+    }
     const late: [Scope, JsNode, VarKind][] = [];
     const blockFns: [Scope, JsNode, JsNode][] = [];
     /** The simple catch parameter `name` of a catch clause between `at` and the var scope `vs`. */
@@ -458,7 +495,7 @@ export function moduleSemantics(g: Graph, r: JsFileResult): JsModule {
     // Annex B.3.3 (sloppy code): a function declared in a block also sets a `var` of its name in the enclosing function
     // when it is evaluated, unless that `var` would conflict with a lexical declaration or a parameter (B.3.3.1).
     for (const [block, fn, ident] of blockFns) {
-        if (strict(fn)) continue;
+        if (strict(fn) || interpolated.has(m.bindings.get(ident.id)!.id)) continue;
         const name = ident.native.name as string;
         const vs = varScope(block);
         let outer: Variable | null = null;
@@ -525,6 +562,14 @@ export function moduleSemantics(g: Graph, r: JsFileResult): JsModule {
     for (const n of r.nodes) {
         if (n.type !== "Identifier" || m.bindings.has(n.id) || !isReference(n)) continue;
         const name = n.native.name as string;
+        // A placeholder parsed as a name refers to its Interpolation, never to a variable or global.
+        const site = e ? siteAt(e.spans, n.start, n.end) : -1;
+        if (site >= 0 && e!.sites.has(site)) {
+            const ref: Ref = { target: e!.sites.get(site)!, resolution: "interpolation", v: null, global: null };
+            m.refs.set(n.id, ref);
+            pending.push([n, ref]);
+            continue;
+        }
         let v: Variable | null = null;
         let dynamic = false;
         for (let s: Scope | null = m.scopeAt.get(n.id)!; s; s = s.parent) {
@@ -550,9 +595,11 @@ export function moduleSemantics(g: Graph, r: JsFileResult): JsModule {
             let id = unresolved.get(name);
             if (!id) {
                 id = nodeId("UnresolvedReference", LANGUAGE, r.file, name);
-                const reason = COMMONJS_GLOBALS.has(name)
-                    ? `${name} is a CommonJS wrapper variable, not defined in an ES module`
-                    : `${name}: no declaration in scope and not a Node.js global`;
+                const reason = !COMMONJS_GLOBALS.has(name)
+                    ? `${name}: no declaration in scope and not a Node.js global`
+                    : format === "github-script"
+                      ? `${name} is not in scope of a github-script script: a function body gets only the wrapper's parameters and the globals (GS13)`
+                      : `${name} is a CommonJS wrapper variable, not defined in an ES module`;
                 sem("UnresolvedReference", n, id, { name, reason }, name);
                 g.node(id).layer = "reference";
                 unresolved.set(name, id);
@@ -564,9 +611,15 @@ export function moduleSemantics(g: Graph, r: JsFileResult): JsModule {
     }
     // Variables: identities before their edges (the implicit `arguments` were created during resolution).
     for (const v of m.variables) {
-        const props = { kind: v.kind, exported: undefined as true | undefined };
-        sem("Variable", v.decl, v.id, props, v.name);
-        g.addEdge("DECLARES", v.scope.id, v.id, { key: v.name });
+        const ip = interpolated.get(v.id);
+        const props = {
+            kind: v.kind,
+            exported: undefined as true | undefined,
+            ...wrapperProps.get(v.id),
+            ...(ip ? { name: "dynamic", interpolation: ip } : {}),
+        };
+        sem("Variable", v.decl, v.id, props, ip ? null : v.name);
+        g.addEdge("DECLARES", v.scope.id, v.id, { key: ip ? undefined : v.name });
     }
     for (const [n, ref] of pending)
         g.addEdge("REFERS_TO", n.id, ref.target, {
@@ -580,9 +633,9 @@ export function moduleSemantics(g: Graph, r: JsFileResult): JsModule {
             const decl = n.parent?.type === "VariableDeclarator" && n.key === "init" ? kid(n.parent, "id") : null;
             const isMethod = n.type === "ObjectMethod" || n.type === "ClassMethod" || n.type === "ClassPrivateMethod";
             const name =
-                str(id?.native.name) ??
+                (id ? nameOf(m, id) : null) ??
                 (isMethod ? propertyKey(m, n) : null) ??
-                (decl?.type === "Identifier" ? str(decl.native.name) : null);
+                (decl?.type === "Identifier" ? nameOf(m, decl) : null);
             const methodKind = str(n.native.kind);
             const kind =
                 n.type === "FunctionDeclaration"
@@ -621,7 +674,7 @@ export function moduleSemantics(g: Graph, r: JsFileResult): JsModule {
                         : p.type === "RestElement"
                           ? kid(p, "argument")!
                           : p;
-                const pname = inner.type === "Identifier" ? (inner.native.name as string) : null;
+                const pname = inner.type === "Identifier" ? nameOf(m, inner) : null;
                 const pattern =
                     {
                         Identifier: "identifier",
@@ -851,8 +904,21 @@ export function linkModules(g: Graph, modules: JsModule[], resolve: Resolver) {
             const specifier = staticString(m, spec);
             const r =
                 specifier === null
-                    ? { unresolved: "dynamic specifier (not a string literal)" }
-                    : resolve(m.file, specifier, kind);
+                    ? {
+                          unresolved:
+                              spec && m.result.embedded && siteAt(m.result.embedded.spans, spec.start, spec.end) >= 0
+                                  ? "the specifier holds a ${{ }} site: its text is known only at run time (GS8)"
+                                  : "dynamic specifier (not a string literal)",
+                      }
+                    : m.format === "github-script" && kind === "require" && specifier === "@actions/github"
+                      ? { unresolved: "@actions/github is ESM-only: require() of it fails in github-script v9 (GS11)" }
+                      : m.format === "github-script" && kind === "dynamic-import" && /^\.{1,2}(\/|$)/.test(specifier)
+                        ? // GS17 documents absolute paths only; a relative one resolves against the action's bundle
+                          {
+                              unresolved:
+                                  "relative import() in a github-script script: only an absolute path is documented (GS17)",
+                          }
+                        : resolve(m.file, specifier, kind);
             let target: string;
             let mod: JsModule | null = null;
             let external: string | null = null;
@@ -939,8 +1005,17 @@ export function linkModules(g: Graph, modules: JsModule[], resolve: Resolver) {
  * import is possible, I5). */
 export const isRequire = (m: JsModule, n: JsNode) => {
     const c = m.kid(n, "callee");
-    return c?.type === "Identifier" && m.refs.get(c.id)?.global === "require";
+    const ref = c?.type === "Identifier" ? m.refs.get(c.id) : undefined;
+    // In embedded github-script code, the wrapper's `require` parameter (GS3, GS15).
+    return ref?.global === "require" || (!!ref?.v && m.wrappers.get(ref.v.id) === "require");
 };
+
+/** Provenance of what the github-script summary contributes (Phase 7 §2): source, model and rules. */
+export const summaryOf = (e: { props: Record<string, unknown> }, rule: string[]) => ({
+    source: "summary",
+    model: e.props.model,
+    rule,
+});
 /** A reference whose binding a direct eval may change at run time (its static candidate kept, I5). */
 export const isDynamic = (m: JsModule, n: JsNode | null) => !!n && m.refs.get(n.id)?.resolution === "dynamic";
 

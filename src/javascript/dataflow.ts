@@ -41,6 +41,7 @@ import { LANGUAGE, type JsFileResult, type JsNode } from "./frontend.js";
 import {
     builtinModels,
     METHODS,
+    WRAPPER_APIS,
     methodOf,
     type ApiRef,
     type Def,
@@ -61,6 +62,7 @@ import {
     memberKey,
     moduleSemantics,
     propertyKey,
+    summaryOf,
     type Export,
     type Fn,
     type ImportSite,
@@ -607,7 +609,7 @@ class Pass {
         this.edge("DERIVED_FROM", id, ast.id);
         return id;
     }
-    private external(of: "module" | "global" | "method", name: string, member: string) {
+    private external(of: "module" | "global" | "method" | "wrapper", name: string, member: string) {
         const id = nodeId("ExternalReference", LANGUAGE, of, name, member);
         return this.node({
             id,
@@ -926,8 +928,20 @@ class Pass {
         const s = new St();
         if (!b.parent) {
             for (const n of m.kids(b, "body")) if (n?.type === "ImportDeclaration") this.imports(n, s, c);
+            const e = m.result.embedded;
+            // Embedded code: each wrapper parameter the script uses holds its API (GS2), from the call that runs it.
+            const used = e ? new Set([...m.refs.values()].map((r) => r.v?.id)) : null;
+            for (const v of m.variables)
+                if (e && m.wrappers.has(v.id) && used!.has(v.id)) {
+                    const { api, rule } = WRAPPER_APIS[v.name] ?? { api: { base: "wrapper", name: v.name, path: [] } };
+                    const from = this.external(api.base, api.name, api.path.join("."));
+                    this.flow(from, v.id, { kind: "value", via: "WRAPPER", ...summaryOf(e, rule ?? ["GS2"]) });
+                    this.gen(v, { id: v.id, kind: "value", value: true, body: b, shape: { ext: api } }, s, c);
+                }
             this.hoist(m.kids(b, "body"), s, c);
             this.stmts(m.kids(b, "body"), s, c);
+            // GS5: the result is undefined when the body completes without a return.
+            if (e && this.emit) e.completes = !s.dead;
         } else if (fn) {
             if (fn.args) this.gen(fn.args, { id: fn.args.id, kind: "value", value: true, body: b, shape: {} }, s, c);
             for (const p of fn.params) this.param(fn, p, s, c);
@@ -999,6 +1013,8 @@ class Pass {
         }
     }
     private returned(val: Val, c: Ctx) {
+        // Embedded code: a return of the top-level body is the script's result (GS1, GS5).
+        if (!c.fn && c.body === c.m.root && this.emit) c.m.result.embedded?.returns.add(val.id);
         if (!c.fn) return;
         let a = this.rets.get(c.fn.id);
         if (!a) this.rets.set(c.fn.id, (a = []));
@@ -1310,7 +1326,7 @@ class Pass {
                 const ref: Ref | undefined = v
                     ? { target: v.id, resolution: "exact", v, global: null }
                     : m.refs.get(t.id);
-                if (!ref) return;
+                if (!ref || ref.resolution === "interpolation") return;
                 this.edge("WRITES", op.id, ref.target, { props: { access: t.id } });
                 this.defer(t.id, c, from, { via: from[0]?.via ?? "ASSIGN" });
                 if (ref.v) this.gen(ref.v, { id: t.id, kind: "value", value: true, body: c.body, shape }, s, c);
@@ -1704,6 +1720,8 @@ class Pass {
     private read(n: JsNode, s: St, c: Ctx): Val {
         const ref = c.m.refs.get(n.id);
         if (!ref) return { id: n.id, shape: {} }; // not a reference (cannot happen for expression positions)
+        // A `${{ }}` placeholder: source text spliced in before parsing (its Interpolation flows in), not a variable.
+        if (ref.resolution === "interpolation") return { id: n.id, shape: {} };
         this.edge("READS", n.parent!.id, ref.target, { props: { access: n.id } });
         const dynamic = ref.resolution === "dynamic";
         // An unresolved name carries no value of its own: its UnresolvedReference stands for it in the flows.
@@ -1958,7 +1976,11 @@ class Pass {
         if (n.type === "CallExpression" && isRequire(m, n)) {
             // `require` a direct eval may shadow (I5): the import is possible.
             const dyn = isDynamic(m, calleeAst);
-            this.edge("CALLS", n.id, this.external("global", "require", ""), {
+            // Embedded github-script code calls the wrapper's require (GS3), not a CommonJS global.
+            const req = m.wrappers.size
+                ? this.external("wrapper", "require", "")
+                : this.external("global", "require", "");
+            this.edge("CALLS", n.id, req, {
                 props: { certainty: dyn ? "possible" : "definite", model: true },
             });
             const site = m.imports.get(n.id);
@@ -1994,7 +2016,7 @@ class Pass {
             const target = this.external(ext.base, ext.name, ext.path.join("."));
             const certainty = ext.dyn ? "possible" : "definite";
             this.edge("CALLS", n.id, target, { props: { certainty, model: res ? true : undefined } });
-            if (!res) this.opaque(n, args, receiver, `${apiName(ext)}: external API without a model`);
+            if (!res) this.opaque(n, args, receiver, `${apiName(ext)}: ${unmodelled(ext)}`);
             return { id: n.id, shape: res?.shape ?? {} };
         }
         if (receiver && key !== null && Object.hasOwn(METHODS, key) && !receiver.shape.fields?.has(key)) {
@@ -2166,6 +2188,7 @@ class Pass {
         return id;
     }
     private model(ext: ApiRef) {
+        if (ext.base === "wrapper") return undefined; // explicitly unmodelled (WRAPPER_APIS)
         return (ext.base === "global" ? this.models.globals : this.models.modules).get(ext.name);
     }
     private api(n: JsNode, base: ApiRef, args: Arg[], receiver: Val | null, s: St, c: Ctx): ModelApi {
@@ -2321,6 +2344,14 @@ function envWrite(m: JsModule, t: JsNode): string | null {
     return memberKey(m, t) ?? "@";
 }
 const apiName = (e: ApiRef) => [e.name, ...e.path].join(".");
+/** Why a call of an API has no model: a github-script wrapper parameter's API (GS2, GS4: the GitHub API client's
+ * requests are an unknown effect), or any other external API. */
+const unmodelled = (e: ApiRef) =>
+    e.base !== "wrapper"
+        ? "external API without a model"
+        : e.name === "octokit" || e.name === "getOctokit"
+          ? "a GitHub API request through the github-script API client: an unknown effect, not modelled (GS4)"
+          : "a github-script wrapper API, not modelled (GS2)";
 /** A short display name of a callee: `a.b.c`, `this.x`, `f()`, `[computed]`. */
 export function displayName(m: JsModule, n: JsNode, depth = 0): string {
     if (depth > 4) return "…";
