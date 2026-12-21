@@ -1,0 +1,9 @@
+name: greet
+inputs:
+  who:
+    default: world
+runs:
+  using: composite
+  steps:
+    - run: echo "hello ${{ inputs.who }}"
+      shell: bash

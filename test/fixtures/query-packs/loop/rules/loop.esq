@@ -1,0 +1,4 @@
+while (true) {
+    // never returns
+}
+export default {};

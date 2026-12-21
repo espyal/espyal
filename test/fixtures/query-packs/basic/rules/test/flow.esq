@@ -1,0 +1,28 @@
+import type { EsqFlowRule } from "espyal/query";
+import { guard, interpolations, line10, meta, singleQuoted, title } from "../../lib/common.esq";
+
+const base = { ...meta, kind: "flow", sources: title, sinks: interpolations } as const;
+
+export default [
+    {
+        ...base,
+        id: "test/flow",
+        name: "Flow with barrier and interceptors",
+        barriers: [line10],
+        interceptors: [guard, singleQuoted],
+        ruleset: ["flow"],
+        tags: ["test"],
+        cwe: ["CWE-78"],
+    },
+    { ...base, id: "test/definite", name: "Definite paths only", accept: "definite" },
+    { ...base, id: "test/no-summaries", name: "Native edges only", summaries: false },
+    {
+        ...base,
+        id: "test/excluded",
+        name: "Exclusions",
+        exclusions: ["MATCH (n:Node {id: $sink}) WHERE n.line <> 8 RETURN n.id AS id"],
+    },
+    { ...base, id: "test/opaque", name: "Unknowns", unknowns: ["log"], ruleset: ["flow"] },
+    { ...base, id: "test/bounded", name: "Depth bound", bounds: { maxDepth: 2 } },
+    { ...base, id: "test/capped", name: "Finding bound", bounds: { maxFindings: 1 } },
+] satisfies EsqFlowRule[];

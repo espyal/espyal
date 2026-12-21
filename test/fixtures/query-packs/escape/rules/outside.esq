@@ -1,0 +1,2 @@
+import { meta } from "../../basic/lib/common.esq";
+export default meta;

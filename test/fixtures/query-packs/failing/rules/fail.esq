@@ -1,0 +1,13 @@
+// Compiles, but returns an id that is no node: the rule fails at run time.
+export default {
+    id: "failing/no-node",
+    kind: "graph",
+    name: "n",
+    message: "m",
+    description: "d",
+    severity: "info",
+    invariant: "i",
+    remediation: "r",
+    references: ["https://example.invalid/"],
+    match: { cypher: "RETURN 'not-a-node' AS id" },
+};

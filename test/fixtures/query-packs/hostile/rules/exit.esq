@@ -1,0 +1,3 @@
+import { meta } from "../lib/meta.esq";
+process.exit(0);
+export default { ...meta, id: "hostile/exit" };

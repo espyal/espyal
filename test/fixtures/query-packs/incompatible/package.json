@@ -1,0 +1,1 @@
+{ "name": "future-pack", "version": "9.0.0", "private": true, "type": "module", "espyal": { "queryApi": 2, "graphSchema": [8] } }

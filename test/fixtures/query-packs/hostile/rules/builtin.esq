@@ -1,0 +1,3 @@
+import { meta } from "../lib/meta.esq";
+const fs = (process as unknown as { getBuiltinModule?: (m: string) => unknown }).getBuiltinModule?.("node:fs");
+export default { ...meta, id: "hostile/builtin", description: String(fs) };

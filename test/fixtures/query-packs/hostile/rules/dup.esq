@@ -1,0 +1,2 @@
+import { meta } from "../lib/meta.esq";
+export default { ...meta, id: "hostile/ok" };

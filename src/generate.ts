@@ -72,6 +72,7 @@ export function buildGraph(
     js: JsFileResult[];
     javascript: JsAnalysis;
     node: { programs: Map<string, Program>; operations: Map<string, JsFileOperation[]> };
+    parseMs: number;
 } {
     const t0 = performance.now();
     const g = new Graph();
@@ -159,6 +160,7 @@ export function buildGraph(
     // JavaScript embedded in YAML (Phase 7: actions/github-script v9 scripts), analysed with the repository's modules.
     const embedded = embeddedScripts(g, gha);
     for (const r of embedded) diagnostics += r.errors.length + (r.notParsed ? 1 : 0);
+    const parseMs = performance.now() - t0; // the frontends (parsing into AST rows); the rest is semantic passes
     // JavaScript semantics and data flow (independent of YAML and shell), with Node.js module resolution over the
     // snapshot and the Node.js API models; then each module's process summary, which the shell binds where a command
     // runs it (`node f.js`, a node-shebang file).
@@ -201,6 +203,7 @@ export function buildGraph(
         js,
         javascript,
         node: { programs, operations },
+        parseMs,
     };
 }
 

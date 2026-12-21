@@ -23,3 +23,17 @@ export { FlowGraph, type Boundary, type FlowPath, type TraceOptions, type TraceR
 export { exportGraph, inspect, stats, toDot } from "./commands.js";
 export { MODELS, resolveAction } from "./actions/registry.js";
 export type { ActionModel, ActionResolution } from "./actions/types.js";
+// Query API v1 (types also at `espyal/query`) and the runtime that loads and runs query packs.
+export * from "./query/api.js";
+export { loadQueryPack, readManifest, resolvePack, selectRules, QueryPackError, type QueryPack } from "./query/load.js";
+export { cypherParams, cypherProblem, validateRules } from "./query/validate.js";
+export {
+    checkCypher,
+    confidence,
+    CONFIDENCE,
+    openRepository,
+    runRules,
+    type QueryTarget,
+    type RunOptions,
+} from "./query/run.js";
+export { formatText, toJson, toSarif } from "./query/format.js";

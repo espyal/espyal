@@ -226,6 +226,177 @@ graph
         })
     );
 
+// Query packs (Phase 8). Loaded only by these commands, so graph commands need no pack and no query code.
+type QueryOpts = { format: string; queries?: string; rules?: string; output?: string; timings?: boolean };
+const queryOptions = (c: Command) =>
+    c
+        .option("--format <format>", "text, json or sarif", "text")
+        .option(
+            "--queries <dir>",
+            "Query pack (default: $ESPYAL_QUERIES, else the espyal-queries package installed next to espyal)"
+        )
+        .option("--rules <selection>", "Comma-separated rule set names and rule ids (default: every rule)")
+        .option("-o, --output <file>", "Write to a file instead of stdout")
+        .option("--timings", "Print phase timings, peak RSS and output size to stderr");
+
+/** Load the pack and the rules `--rules` selects; an invalid pack exits 2. */
+async function packRules(o: QueryOpts, scanned?: string) {
+    const { loadQueryPack, resolvePack, selectRules, QueryPackError } = await import("./query/load.js");
+    const pack = await loadQueryPack(resolvePack(o.queries, scanned));
+    if (pack.errors.length)
+        throw new QueryPackError(
+            `query pack ${pack.manifest.name}@${pack.manifest.version} is invalid:\n${pack.errors.map((e) => `    ${e}`).join("\n")}`
+        );
+    return { pack, ...selectRules(pack.rules, o.rules) };
+}
+
+/** Check, run and print; exit 3 when a rule failed. */
+async function findings(
+    o: QueryOpts,
+    load: (t: Record<string, number>) => Promise<{ db: GraphDb; flow?: FlowGraph }>,
+    scanned?: string
+) {
+    if (!["text", "json", "sarif"].includes(o.format))
+        throw new Error(`unknown format ${o.format} (text, json, sarif)`);
+    const start = performance.now();
+    const t: Record<string, number> = {};
+    let mark = performance.now();
+    const lap = (k: string) => {
+        t[k] = (t[k] ?? 0) + performance.now() - mark;
+        mark = performance.now();
+    };
+    const { pack, rules, report } = await packRules(o, scanned);
+    lap("rule loading/initialization");
+    const target = await load(t);
+    mark = performance.now();
+    try {
+        const { checkCypher, runRules } = await import("./query/run.js");
+        const { QueryPackError } = await import("./query/load.js");
+        const bad = await checkCypher(target.db, rules);
+        if (bad.length)
+            throw new QueryPackError(
+                `query pack ${pack.manifest.name}@${pack.manifest.version}: queries do not compile:\n${bad.map((e) => `    ${e}`).join("\n")}`
+            );
+        lap("rule loading/initialization");
+        const run = { analysisMs: 0, normalizationMs: 0 };
+        const result = await runRules(target, rules, {
+            pack: { name: pack.manifest.name, version: pack.manifest.version },
+            report,
+            timings: run,
+        });
+        const fmt = await import("./query/format.js");
+        const text =
+            o.format === "json"
+                ? fmt.toJson(result)
+                : o.format === "sarif"
+                  ? JSON.stringify(fmt.toSarif(result), null, 2) + "\n"
+                  : fmt.formatText(result);
+        mark = performance.now();
+        out(text, o.output);
+        t["security analysis"] = run.analysisMs;
+        t["finding normalization"] = run.normalizationMs + (performance.now() - mark);
+        if (o.timings) {
+            const ms = (x: number) => `${Math.round(x)} ms`;
+            const lines = Object.entries(t).map(([k, v]) => `[t] ${k}: ${ms(v)}`);
+            lines.push(
+                `[t] total: ${ms(performance.now() - start)}`,
+                `[t] peak RSS: ${Math.round(process.resourceUsage().maxRSS / 1024)} MB`,
+                `[t] output: ${Buffer.byteLength(text)} bytes`
+            );
+            console.error(lines.join("\n"));
+        }
+        for (const e of result.errors) console.error(`[!] rule ${e.ruleId} failed: ${e.message}`);
+        if (result.errors.length) process.exitCode = 3;
+    } finally {
+        await target.db.close();
+    }
+}
+
+queryOptions(
+    program
+        .command("scan <repository>")
+        .description("Build a repository's graph and run a query pack's rules over it (findings are never stored)")
+        .option("--db <file>", "Also write the graph database to this file (reusable with `graph findings`)")
+).action((repository: string, o: QueryOpts & { db?: string }) => {
+    if (!existsSync(repository) || !statSync(repository).isDirectory())
+        throw new Error(`${repository} is not a directory`);
+    return findings(
+        o,
+        async (t) => {
+            const { generate } = await import("./generate.js");
+            const t0 = performance.now();
+            const { sources, graph: g, summary, parseMs } = generate(repository);
+            const read = performance.now() - t0 - summary.durationMs;
+            t["source parsing"] = read + parseMs;
+            t["graph construction"] = summary.durationMs - parseMs;
+            const meta = { generator: `${pkg.name} ${pkg.version}`, schema: SCHEMA_SOURCE, ...summary };
+            const t1 = performance.now();
+            let db: GraphDb;
+            if (o.db) {
+                await GraphDb.write(o.db, g, sources, { ...meta, durationMs: Math.round(summary.durationMs) });
+                db = await GraphDb.open(o.db);
+                t["DB persistence"] = performance.now() - t1;
+            } else db = await GraphDb.memory(g, sources, meta);
+            const t2 = performance.now();
+            const flow = FlowGraph.fromGraph(g);
+            t["rule loading/initialization"] += performance.now() - t2;
+            if (!o.db) t["graph construction"] += t2 - t1; // the in-memory database is part of building the graph
+            return { db, flow };
+        },
+        repository
+    );
+});
+
+queryOptions(
+    graph
+        .command("findings <db>")
+        .description("Run a query pack's rules over an existing graph database (opened read-only)")
+).action((db: string, o: QueryOpts) =>
+    findings(o, async (t) => {
+        const t0 = performance.now();
+        const d = await GraphDb.open(db);
+        t["graph loading"] = performance.now() - t0;
+        return { db: d }; // the flow graph is loaded from it only if a flow rule runs
+    })
+);
+
+const rules = program.command("rules").description("Inspect a query pack's rules");
+rules
+    .command("list")
+    .description("The pack's name, version, compatibility, rule sets and rules")
+    .option("--queries <dir>", "Query pack (default: $ESPYAL_QUERIES, else espyal-queries next to espyal)")
+    .option("--json", "Print JSON")
+    .action(async (o: { queries?: string; json?: boolean }) => {
+        const { pack } = await packRules({ format: "text", queries: o.queries });
+        const all = pack.rules;
+        const { ruleMeta } = await import("./query/validate.js");
+        const metas = all.map(ruleMeta).sort((a, b) => (a.id < b.id ? -1 : 1));
+        if (o.json) return void out(JSON.stringify({ pack: pack.manifest, rules: metas }, null, 2) + "\n");
+        const sets = [...new Set(metas.flatMap((r) => r.ruleset ?? []))].sort();
+        const m = pack.manifest;
+        const lines = [
+            `${m.name}@${m.version} (${pack.root}): query API ${JSON.stringify(m.queryApi)}, graph schema ${JSON.stringify(m.graphSchema)}`,
+            `rule sets: ${sets.join(", ") || "none"}`,
+            `${metas.length} rule(s):`,
+            ...metas.map(
+                (r) =>
+                    `  ${r.id}  ${r.kind} ${r.severity}${r.ruleset?.length ? ` [${r.ruleset.join(", ")}]` : ""}  ${r.name}`
+            ),
+        ];
+        out(lines.join("\n") + "\n");
+    });
+rules
+    .command("explain <id>")
+    .description("A rule's metadata and queries")
+    .option("--queries <dir>", "Query pack (default: $ESPYAL_QUERIES, else espyal-queries next to espyal)")
+    .action(async (id: string, o: { queries?: string }) => {
+        const { pack } = await packRules({ format: "text", queries: o.queries });
+        const all = pack.rules;
+        const r = all.find((x) => x.id === id);
+        if (!r) throw new Error(`no rule ${id} in ${pack.manifest.name}@${pack.manifest.version}`);
+        out(JSON.stringify(r, null, 2) + "\n");
+    });
+
 function flowText(fg: FlowGraph, r: TraceResult) {
     const at = (id: string) => {
         const n = fg.nodes.get(id)!;
@@ -269,7 +440,7 @@ function flowText(fg: FlowGraph, r: TraceResult) {
     return lines.join("\n") + "\n";
 }
 
-program.parseAsync().catch((e: Error) => {
+program.parseAsync().catch((e: Error & { exitCode?: number }) => {
     console.error(`[!] ${e.message}`);
-    process.exit(1);
+    process.exit(e.exitCode ?? 1);
 });

@@ -1,0 +1,22 @@
+name: triage
+on: [issues, issue_comment]
+jobs:
+  greet:
+    runs-on: ubuntu-latest
+    steps:
+      - name: direct
+        run: echo "${{ github.event.issue.title }}"
+      - name: barred
+        run: echo ${{ github.event.issue.title }}
+      - name: guarded
+        if: github.event.issue.title != ''
+        run: printf '%s' '${{ github.event.issue.title }}'
+      - name: either
+        run: echo "${{ github.event.issue.title || 'none' }}"
+      - name: download
+        id: dl
+        uses: actions/download-artifact@v8.0.2
+        with:
+          path: ${{ github.event.issue.title }}
+      - name: summary
+        run: echo "${{ steps.dl.outputs.download-path }}"

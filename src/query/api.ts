@@ -1,0 +1,497 @@
+// Espyal query API, version 1 (`espyal/query`): the data a query pack's `.esq` modules export, and the findings the
+// engine returns. Types and constants only; the imports are type-only, so `import type { EsqRule } from
+// "espyal/query"` in a `.esq` file is erased by type stripping and the loader never resolves it.
+//
+// A query module builds plain data (objects, arrays, strings, numbers, booleans): Cypher text and flow options. No
+// function or class instance in an export is accepted, and no query code runs against the graph: graph matching is
+// read-only Cypher over the database, data flow is the engine's context-sensitive traversal (`FlowGraph.trace`).
+import type { InputRole } from "../actions/types.js";
+import type { Rel } from "../schema.js";
+
+export type { InputRole, Rel };
+
+/** Version of this API. A pack declares it in its package.json (`"espyal": {"queryApi": 1, ...}`); another value is
+ * refused. Bumped only for breaking changes; additive fields keep the version. */
+export const QUERY_API = 1;
+
+/** Graph schema versions (`Meta.schemaVersion`) this engine's query API describes. A pack lists the versions its
+ * Cypher was written for (`"graphSchema": [7]`); a pack that does not list the engine's version is refused. */
+export const GRAPH_SCHEMAS: readonly number[] = [7];
+
+/** How bad a violation is if true (TaintWire's scale). A rule property; evidence never changes it. */
+export type Severity = "info" | "low" | "medium" | "high" | "critical";
+/** Every severity, least severe first. */
+export const SEVERITIES: readonly Severity[] = ["info", "low", "medium", "high", "critical"];
+
+/** How sure the evidence is, from the engine's fixed table (`src/query/run.ts`, `confidence`). Never numeric. */
+export type Confidence = "high" | "medium" | "low";
+
+/** Certainty of a flow edge or path as the graph records it (a path's is its weakest edge's). */
+export type Certainty = "definite" | "conditional" | "possible";
+/** Every certainty, strongest first. */
+export const CERTAINTIES: readonly Certainty[] = ["definite", "conditional", "possible"];
+
+/** `confirmed`: modelled evidence with no uncertainty beyond action-summary provenance. `possible`: the finding
+ * depends on a condition, an assumption or incomplete analysis (see the finding's `uncertainty`). */
+export type Status = "confirmed" | "possible";
+
+/** Node types of graph schema 7 (`docs/reference/node-types.md`). Native AST types of the YAML, Bash and JavaScript
+ * parsers (`Pair`, `CallExpr`, `MemberExpression` …) are also node types: hence the open fallback. */
+export type NodeType =
+    | "Repository"
+    | "File"
+    | "Diagnostic"
+    | "Document"
+    | "YAMLMap"
+    | "YAMLSeq"
+    | "Pair"
+    | "Scalar"
+    | "Alias"
+    | "Workflow"
+    | "Action"
+    | "Trigger"
+    | "Job"
+    | "Step"
+    | "Input"
+    | "Output"
+    | "EnvVar"
+    | "Permission"
+    | "Condition"
+    | "Script"
+    | "Expression"
+    | "MatrixVariable"
+    | "DefaultValue"
+    | "Argument"
+    | "CallOutput"
+    | "ImplicitInput"
+    | "EnvironmentEntry"
+    | "ContextAccess"
+    | "IndexAccess"
+    | "Literal"
+    | "Star"
+    | "FunctionCall"
+    | "Unary"
+    | "Binary"
+    | "Logical"
+    | "Grouping"
+    | "ShellProcess"
+    | "ShellFunction"
+    | "ShellCommand"
+    | "ShellVariable"
+    | "ShellParameter"
+    | "StandardStream"
+    | "FileWrite"
+    | "FileRead"
+    | "Interpolation"
+    | "Module"
+    | "Scope"
+    | "Variable"
+    | "Function"
+    | "Parameter"
+    | "Export"
+    | "OpaqueCall"
+    | "ProcessArgument"
+    | "ChildProcess"
+    | "RunnerResource"
+    | "ResourceVersion"
+    | "Context"
+    | "ContextProperty"
+    | "Secret"
+    | "Global"
+    | "ActionModel"
+    | "RunnerVariable"
+    | "ExternalReference"
+    | "UnresolvedReference"
+    | (string & {});
+
+/** Forward end kinds of `FlowGraph.boundary`: why a value goes no further (`docs/architecture/traversal.md`, Ends).
+ * The values a flow rule's `unknowns` may list. */
+export const END_KINDS = [
+    "command-text",
+    "process-environment",
+    "condition",
+    "external-input",
+    "action-program",
+    "action-environment",
+    "unresolved-callee",
+    "field",
+    "unused",
+    "context",
+    "bound",
+    "external-command",
+    "unsupported-language",
+    "eval",
+    "dynamic-command",
+    "builtin",
+    "file-write",
+    "runner-file",
+    "log",
+    "discarded",
+    "unread-variable",
+    "unread-argument",
+    "uncalled",
+    "unresolved-script",
+    "unsupported-dialect",
+    "unparsed-script",
+    "ineffective-env",
+    "unmodelled",
+    "unknown-call",
+    "file-path",
+    "child-process",
+    "unimported-export",
+    "unread-parameter",
+    "unread-definition",
+    "unanalysed-reader",
+    "unanalysed-preload",
+    "action-input",
+    "action-output",
+    "source-text",
+    "runner-state",
+    "file-state",
+    "dropped-record",
+    "unknown-record",
+    "job-summary",
+    "path-entry",
+    "unreferenced-output",
+] as const;
+/** A forward end kind (see `END_KINDS`). */
+export type EndKind = (typeof END_KINDS)[number];
+
+/** Parameters an annotation query (`interceptors`, `exclusions`) of a flow rule may use: `$sink` and `$source` (node
+ * ids) and `$path` (the finding's path node ids, source first). A graph rule's get `$sink` (the row's id) and `$path`
+ * (the row's id, then its `evidence` ids). */
+export const ANNOTATION_PARAMS = { flow: ["sink", "source", "path"], graph: ["sink", "path"] } as const;
+// `$path` is the ordered list of node ids only; an annotation that needs the edges matches `FLOWS_TO` between
+// consecutive ids itself.
+
+/**
+ * A set of graph nodes, chosen by read-only Cypher over the single `Node` table and its relationship tables. Each
+ * query must `RETURN` a column `id` (a node id). Optional columns: `kind` (a short label for the row, shown in
+ * findings), `certainty` (`definite | conditional | possible`, for a graph rule whose fact is itself uncertain) and
+ * `evidence` (a list of node ids, a graph rule finding's related locations). Rows of all queries are merged by `id`
+ * (first row wins). Writes, `CALL`, `LOAD`, `COPY`, `EXPORT` and several statements in one string are refused when
+ * the pack loads.
+ */
+export interface EsqSelector {
+    /** One query, or variants whose rows are merged. */
+    cypher: string | string[];
+    /**
+     * Parameter binding (TaintWire's `uses`): `$name` in the Cypher is the list of ids selector `uses[name]` returns.
+     * Every `$name` a query uses must be bound here and the selectors must not form a cycle. If a bound selector is
+     * empty, so is this one (its queries do not run).
+     */
+    uses?: Record<string, EsqSelector>;
+}
+
+/** A barrier: nodes a value may not pass, an exact cut in the flow traversal, with the reason the cut is sound. */
+export interface EsqBarrier extends EsqSelector {
+    /** Why a value passing these nodes cannot violate the rule's invariant in this sink context, with its citation. A
+     * flow that reaches a sink only through a barrier is reported as a suppressed finding with this reason. */
+    reason: string;
+}
+
+/** Bounds on one rule's work. Reaching any of them is recorded as a `truncated` unknown; nothing is dropped
+ * silently. */
+export interface EsqBounds {
+    /** Most hops on one flow path. Default 100 (the traversal's default). */
+    maxDepth?: number;
+    /** Most nested invocations (call-string length) on one flow path. Default 8. */
+    maxCallDepth?: number;
+    /** Most traversal states, summed over all of the rule's searches. Default 2,000,000. */
+    maxStates?: number;
+    /** Most findings the rule reports. Default 1,000. */
+    maxFindings?: number;
+}
+
+/** What every rule declares: identity and the metadata findings, SARIF and `espyal rules explain` show. */
+export interface EsqRuleBase {
+    /** Stable id, unique in the pack; convention `<category>/<slug>`, matching the file `rules/<category>/<slug>.esq`.
+     * Letters, digits, `.`, `_`, `-`, `/`. Never reuse an id for a different rule. */
+    id: string;
+    /** Short human title. */
+    name: string;
+    /** One-line message of every finding. */
+    message: string;
+    /** What the rule detects and why it matters. */
+    description: string;
+    /** How bad a violation is if true. */
+    severity: Severity;
+    /** The invariant a finding violates, as one sentence: the finding's explanation. */
+    invariant: string;
+    /** Where the rule applies (triggers, platforms, file kinds), in words. */
+    context?: string;
+    /** Graph vocabulary the rule relies on. `relationships` are checked against the schema's when the pack loads;
+     * `nodeTypes` are documentation (native AST types are open-ended). */
+    requires?: { nodeTypes?: NodeType[]; relationships?: Rel[] };
+    /** Known blind spots and over-approximations. */
+    limitations?: string[];
+    /** How to fix a finding. */
+    remediation: string;
+    /** CWE ids, e.g. `CWE-78`. */
+    cwe?: string[];
+    /** Categories of the evaluation taxonomy this rule covers. */
+    taxonomy?: string[];
+    /** Published guidance the rule is based on (URLs or citations); at least one. */
+    references: string[];
+    /** Free-form tags (SARIF `properties.tags`). */
+    tags?: string[];
+    /** Named rule sets this rule belongs to, selectable with `--rules <set>`. */
+    ruleset?: string[];
+    /**
+     * Rule chaining: ids of rules that run first. Their unsuppressed findings' primary-location node ids are the
+     * Cypher parameter `$flagged` in this rule's selectors (a list, possibly empty); `$flagged` is bound only when
+     * `after` is present. Unknown ids and cycles are refused when the pack loads. Selecting this rule with `--rules`
+     * runs its `after` rules too; their findings are reported only if they are selected themselves.
+     */
+    after?: string[];
+    /**
+     * Annotation queries run once per finding (TaintWire's `interceptors`), with the parameters `ANNOTATION_PARAMS`
+     * lists. Each must `RETURN id, kind, text` and may `RETURN barrier`. A row with a non-null `barrier` (why the
+     * value is fully restricted at this sink) keeps the finding but marks it suppressed with that reason, as js-recon
+     * does; a row without one (a guard, a check) is reported with the finding and lowers its confidence.
+     */
+    interceptors?: string[];
+    /** Queries run once per finding, with the same parameters as `interceptors`: any row drops the finding. Must
+     * `RETURN id`. */
+    exclusions?: string[];
+    /** Work bounds. */
+    bounds?: EsqBounds;
+}
+
+/** A graph rule: every row of `match` is a finding located at its `id` node. */
+export interface EsqGraphRule extends EsqRuleBase {
+    /** Rule kind. */
+    kind: "graph";
+    /** The violating nodes. */
+    match: EsqSelector | EsqSelector[];
+}
+
+/** A flow rule: a value from a `sources` node reaching a `sinks` node on the context-sensitive flow graph. */
+export interface EsqFlowRule extends EsqRuleBase {
+    /** Rule kind. */
+    kind: "flow";
+    /** Where the values of interest start. */
+    sources: EsqSelector | EsqSelector[];
+    /** Where such a value must not arrive. The sink is a finding's primary location. */
+    sinks: EsqSelector | EsqSelector[];
+    /** Nodes a value may not pass: exact traversal cuts, each with its reason. */
+    barriers?: EsqBarrier[];
+    /** Forward end kinds reported as opaque flows (`EsqUnknown`) when a source value reaches them, instead of being
+     * ignored. Never findings. */
+    unknowns?: EndKind[];
+    /** The weakest path certainty still reported. Default `possible` (all). */
+    accept?: Certainty;
+    /** Whether flow edges an action summary contributed (`source: "summary"`) are followed. Default true. */
+    summaries?: boolean;
+}
+
+/** A rule of query API v1. A `.esq` file's `export default` is one rule or a list of them; a file without a default
+ * export is a library of shared selectors and strings. */
+export type EsqRule = EsqGraphRule | EsqFlowRule;
+
+/** The metadata of a rule, without its queries (as results and SARIF carry it). */
+export type EsqRuleMeta = Omit<EsqRuleBase, "interceptors" | "exclusions" | "bounds"> & { kind: EsqRule["kind"] };
+
+/** A place in the repository. Lines and columns are 1-based (SARIF's convention); columns count UTF-16 units. */
+export interface EsqLocation {
+    /** Node id in the graph. */
+    node: string;
+    /** Node type. */
+    type: string;
+    /** Node name, when it has one. */
+    name: string | null;
+    /** Repository-relative POSIX path; null for synthetic nodes (contexts, secrets, action models). */
+    file: string | null;
+    /** First line. */
+    startLine: number | null;
+    /** First column. */
+    startCol: number | null;
+    /** Last line. */
+    endLine: number | null;
+    /** Column after the last character. */
+    endCol: number | null;
+}
+
+/** One hop of a finding's flow path (the `FLOWS_TO` edge's properties that matter for review). */
+export interface EsqPathEdge {
+    /** Node the value leaves. */
+    from: string;
+    /** Node the value reaches. */
+    to: string;
+    /** Flow kind (`value`, `transform`, `select` …). */
+    kind: string | null;
+    /** How the value moves (`expression`, `summary`, `RECORD` …). */
+    via: string | null;
+    /** Edge certainty. */
+    certainty: Certainty;
+    /** `enter` or `exit` for an edge crossing an invocation. */
+    call?: string;
+    /** The invocation site of `call`. */
+    site?: string;
+    /** `summary` for an edge an action summary contributed. */
+    source?: string;
+    /** The ActionModel id of a summary edge. */
+    model?: string;
+    /** Rule ids of the action-summary sources a summary edge rests on. */
+    rule?: string[];
+    /** The edge returns to a caller the traversal does not know. */
+    unknownCaller?: true;
+    /** `assumed-checkout`: the edge enters or leaves a repository file assumed checked out as in the snapshot. */
+    workspace?: string;
+}
+
+/** A node of a finding's flow path, with its call string. */
+export type EsqPathNode = EsqLocation & {
+    /** Call string (invocation site ids, outermost first). */
+    context: string[];
+};
+
+/** A finding's evidence: the flow path (flow rules) or the row's evidence nodes (graph rules). */
+export interface EsqEvidence {
+    /** The `kind` column of the sink's (flow) or row's (graph) selector row, if any. */
+    kind?: string;
+    /** Path certainty (the weakest edge); for a graph rule its `certainty` column, else `definite`. */
+    certainty: Certainty;
+    /** The ordered flow path, source first. */
+    path?: { nodes: EsqPathNode[]; edges: EsqPathEdge[] };
+    /** How the value lands at the sink (`FlowGraph.boundary(sink, "forward")`). */
+    landing?: { kind: string; detail: string };
+    /** Further nodes a graph rule's row named (`evidence` column). */
+    nodes?: EsqLocation[];
+    /** Runner resources the path passes (`ResourceVersion` nodes). */
+    resources?: {
+        node: string;
+        resource: string | null;
+        kind: string | null;
+        name: string | null;
+        certainty: string;
+    }[];
+}
+
+/** Where a finding executes: the workflow, job and step around its primary location or around the outermost
+ * invocation site of its call string (a script's or action's caller). */
+export interface EsqContext {
+    /** The workflow. */
+    workflow?: EsqLocation;
+    /** The job. */
+    job?: EsqLocation;
+    /** The step. */
+    step?: EsqLocation;
+    /** The workflow's trigger events, sorted. For a location reached with no call string inside a definition that is
+     * invoked (a local action, a reusable workflow), the union of the triggers of every workflow that reaches the
+     * definition through local `CALLS_ACTION` / `CALLS_WORKFLOW` edges (transitively), with `entry: "any-caller"`. */
+    triggers: string[];
+    /** `any-caller`: the location was analysed as a definition, for any of its callers (see `triggers`). */
+    entry?: "any-caller";
+    /** Call string of the primary location (invocation site ids, outermost first). */
+    callString: string[];
+}
+
+/** An action summary a finding's path rests on. */
+export interface EsqModel {
+    /** ActionModel node id. */
+    id: string;
+    /** `owner/repo` of the action. */
+    action: string;
+    /** Version (tag) of the model. */
+    version: string;
+    /** `official` or `third-party`. */
+    provenance: string;
+}
+
+/** A row of an interceptor query. */
+export interface EsqAnnotation {
+    /** What the row is (a guard, a check, quoting …). */
+    kind: string;
+    /** Human text. */
+    text: string;
+    /** Where. */
+    location: EsqLocation;
+    /** Why the value is fully restricted at the sink (the finding is then suppressed). */
+    barrier?: string;
+}
+
+/** Kinds of uncertainty, the rows of the confidence table (`src/query/run.ts`). */
+export type UncertaintyKind =
+    | "conditional"
+    | "possible"
+    | "summary"
+    | "major-line"
+    | "unknown-caller"
+    | "assumed-checkout"
+    | "guard"
+    | "truncated";
+
+/** One finding. Deterministic: the same graph and pack give the same JSON. */
+export interface EsqFinding {
+    /** Stable id: 16 hex digits of sha256 of `dedupKey`. */
+    id: string;
+    /** Rule id. */
+    ruleId: string;
+    /** Rule kind. */
+    ruleKind: "graph" | "flow";
+    /** Rule severity. */
+    severity: Severity;
+    /** Engine-derived confidence (fixed table). */
+    confidence: Confidence;
+    /** `confirmed` or `possible`. */
+    status: Status;
+    /** The rule's message. */
+    message: string;
+    /** Primary location: the sink (flow) or the row's node (graph). SARIF's first location. */
+    location: EsqLocation;
+    /** The flow's source node (it may have no file: a context property). */
+    source?: EsqLocation;
+    /** Further located places: the source and intermediate path nodes, or a graph row's evidence nodes. */
+    related: (EsqLocation & { role: "source" | "step" | "evidence" | "annotation" })[];
+    /** Execution context. */
+    context: EsqContext;
+    /** Evidence. */
+    evidence: EsqEvidence;
+    /** `native` when no path edge came from an action summary, else `summary` with the models. */
+    provenance: { kind: "native" | "summary"; models: EsqModel[] };
+    /** What makes the evidence less than certain: the confidence table's rows that applied. */
+    uncertainty: { kind: UncertaintyKind; detail: string; node?: string }[];
+    /** Rows of the rule's interceptors. */
+    annotations: EsqAnnotation[];
+    /** The violated invariant. */
+    explanation: string;
+    /** How to fix it. */
+    remediation: string;
+    /** Set when a barrier or an interceptor row fully restricts the value: the finding is reported but suppressed. */
+    suppression?: { by: "barrier" | "interceptor"; reason: string };
+    /** `ruleId|primary location|source node id`: findings with equal keys are one (the best evidence is kept). */
+    dedupKey: string;
+}
+
+/** Opaque or truncated analysis, reported apart from findings. */
+export interface EsqUnknown {
+    /** Rule id. */
+    ruleId: string;
+    /** `opaque`: a source value reached an end kind the rule lists in `unknowns`. `truncated`: a bound was hit. */
+    reason: "opaque" | "truncated";
+    /** The source the search started from. */
+    source?: EsqLocation;
+    /** Where the value ended (opaque) or where the bound was hit. */
+    end?: EsqLocation;
+    /** The end kind and its explanation, or `bound` and the bound reached. */
+    boundary: { kind: string; detail: string };
+}
+
+/** The result of running rules over one graph. */
+export interface EsqResult {
+    /** The engine. */
+    tool: { name: "espyal"; version: string; queryApi: number };
+    /** The query pack (from its package.json). */
+    pack: { name: string; version: string };
+    /** The graph's schema version. */
+    graphSchema: number;
+    /** The rules that ran, in id order. */
+    rules: EsqRuleMeta[];
+    /** Findings (suppressed ones included), sorted by file, line, column, rule and id. */
+    findings: EsqFinding[];
+    /** Opaque and truncated flows, sorted. */
+    unknowns: EsqUnknown[];
+    /** Rules that failed, with the error. */
+    errors: { ruleId: string; message: string }[];
+}

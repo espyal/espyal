@@ -1,0 +1,702 @@
+// Rule execution: selectors by read-only Cypher, flow by the context-sensitive FlowGraph traversal, findings built
+// from the graph and returned (never written to the database). One database serves any number of rule sets.
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { FlowGraph, type FlowPath, type PathEdge } from "../flow.js";
+import { generate } from "../generate.js";
+import { META, NODE } from "../schema.js";
+import { GraphDb } from "../store.js";
+import {
+    CERTAINTIES,
+    QUERY_API,
+    type Certainty,
+    type Confidence,
+    type EsqAnnotation,
+    type EsqContext,
+    type EsqFinding,
+    type EsqFlowRule,
+    type EsqGraphRule,
+    type EsqLocation,
+    type EsqModel,
+    type EsqPathEdge,
+    type EsqResult,
+    type EsqRule,
+    type EsqSelector,
+    type EsqUnknown,
+    type Status,
+    type UncertaintyKind,
+} from "./api.js";
+import { cypherParams, list, queries, ruleMeta, ruleSelectors } from "./validate.js";
+
+const VERSION = (
+    JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }
+).version;
+const RANK: Record<Certainty, number> = { definite: 0, conditional: 1, possible: 2 };
+const DEFAULTS = { maxDepth: 100, maxCallDepth: 8, maxStates: 2_000_000, maxFindings: 1_000 };
+
+/**
+ * The confidence table, the only place confidence is decided. A finding's confidence is the lowest row any of its
+ * uncertainties falls in; with none, `high`. Severity is never touched.
+ *
+ * | Uncertainty        | Confidence | Why                                                                         |
+ * | ------------------ | ---------- | --------------------------------------------------------------------------- |
+ * | `possible`         | low        | the path (or graph fact) holds only on some interpretations                 |
+ * | `major-line`       | low        | an action summary matched by major tag, or a member not at every tag        |
+ * | `truncated`        | low        | a bound or refusal was hit on the path, or the rule's state budget ran out  |
+ * | `conditional`      | medium     | the path holds only under a condition                                       |
+ * | `summary`          | medium     | an edge rests on an action summary, not on analysed code                    |
+ * | `unknown-caller`   | medium     | the path returns to a caller the traversal does not know                    |
+ * | `assumed-checkout` | medium     | a repository file is assumed to be in the workspace as in the snapshot      |
+ * | `guard`            | medium     | an interceptor found a guard or check without declaring it a barrier        |
+ *
+ * `status` is `confirmed` when every uncertainty is `summary` (modelled evidence), else `possible`.
+ */
+export const CONFIDENCE: Record<UncertaintyKind, Confidence> = {
+    possible: "low",
+    "major-line": "low",
+    truncated: "low",
+    conditional: "medium",
+    summary: "medium",
+    "unknown-caller": "medium",
+    "assumed-checkout": "medium",
+    guard: "medium",
+};
+const LEVEL: Record<Confidence, number> = { high: 0, medium: 1, low: 2 };
+export function confidence(u: { kind: UncertaintyKind }[]): { confidence: Confidence; status: Status } {
+    const c = u.reduce<Confidence>((w, x) => (LEVEL[CONFIDENCE[x.kind]] > LEVEL[w] ? CONFIDENCE[x.kind] : w), "high");
+    return { confidence: c, status: u.every((x) => x.kind === "summary") ? "confirmed" : "possible" };
+}
+
+/** A graph to run rules on: its database and, for flow rules, its flow graph (built from the database if absent). */
+export type QueryTarget = { db: GraphDb; flow?: FlowGraph };
+
+export type RunOptions = {
+    /** The pack the rules come from, recorded in the result. */
+    pack?: { name: string; version: string };
+    /** Ids of the rules whose findings are reported (default: all). The others run only because a reported rule
+     * names them in `after`. */
+    report?: string[];
+    /** Filled with the time spent searching (selectors, traversal, annotations) and building findings. */
+    timings?: { analysisMs: number; normalizationMs: number };
+};
+
+/** Build the graph of the repository at `dir` in memory, with its in-memory database (nothing written to disk).
+ * Close `db` when done. */
+export async function openRepository(dir: string): Promise<QueryTarget & { db: GraphDb; flow: FlowGraph }> {
+    const { sources, graph, summary } = generate(dir);
+    const db = await GraphDb.memory(graph, sources, { generator: `espyal ${VERSION}`, files: summary.files });
+    return { db, flow: FlowGraph.fromGraph(graph) };
+}
+
+type Row = { id: string; kind?: string; certainty?: Certainty; evidence?: string[] };
+type Q = Record<string, unknown>;
+const str = (x: unknown) => (x === null || x === undefined ? null : String(x));
+const num = (x: unknown) => (x === null || x === undefined ? null : Number(x));
+const sha = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 16);
+const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+/** Compile every query of `rules` against `db` (no rows are read). Problems as `rule: where: message`. */
+export async function checkCypher(db: GraphDb, rules: EsqRule[]): Promise<string[]> {
+    const errors: string[] = [];
+    const seen = new Set<string>();
+    const check = async (q: string, at: string) => {
+        if (seen.has(q)) return;
+        seen.add(q);
+        const e = await db.check(q);
+        if (e) errors.push(`${at}: ${e}`);
+    };
+    const visit = async (s: EsqSelector, at: string) => {
+        for (const q of queries(s)) await check(q, at);
+        for (const [k, u] of Object.entries(s.uses ?? {})) await visit(u, `${at}.uses.${k}`);
+    };
+    for (const r of rules) {
+        for (const [i, s] of ruleSelectors(r).entries()) await visit(s, `${r.id}: selector ${i}`);
+        for (const [i, q] of (r.interceptors ?? []).entries()) await check(q, `${r.id}: interceptors[${i}]`);
+        for (const [i, q] of (r.exclusions ?? []).entries()) await check(q, `${r.id}: exclusions[${i}]`);
+    }
+    return errors;
+}
+
+/** Run `rules` over a graph: findings, opaque and truncated flows, and the rules that failed. Deterministic. */
+export async function runRules(
+    target: QueryTarget | GraphDb,
+    rules: EsqRule[],
+    o: RunOptions = {}
+): Promise<EsqResult> {
+    const db = target instanceof GraphDb ? target : target.db;
+    let flowGraph = target instanceof GraphDb ? undefined : target.flow;
+    const t0 = performance.now();
+    let normalizing = 0;
+    const [{ v: schema } = { v: null }] = await db.query(
+        `MATCH (m:${META} {key: 'schemaVersion'}) RETURN m.value AS v`
+    );
+
+    // Selectors memoised by identity (shared selectors arrive as one object), then by content; apart per `$flagged`
+    // binding (a chained rule's), which changes their rows.
+    const memos = new Map<string, { byObj: Map<object, Promise<Row[]>>; byText: Map<string, Promise<Row[]>> }>();
+    const evaluate = (s: EsqSelector, flagged?: string[]): Promise<Row[]> => {
+        const f = flagged ? JSON.stringify(flagged) : "";
+        let m = memos.get(f);
+        if (!m) memos.set(f, (m = { byObj: new Map(), byText: new Map() }));
+        let p = m.byObj.get(s);
+        if (!p) {
+            const key = JSON.stringify(s);
+            p = m.byText.get(key) ?? select(s, flagged);
+            m.byText.set(key, p);
+            m.byObj.set(s, p);
+        }
+        return p;
+    };
+    const run = (q: string, all: Q) => {
+        const named = Object.fromEntries(cypherParams(q).map((p) => [p, all[p]]));
+        return db.query(q, Object.keys(named).length ? named : undefined);
+    };
+    const select = async (s: EsqSelector, flagged?: string[]): Promise<Row[]> => {
+        const params: Q = { flagged };
+        for (const [k, u] of Object.entries(s.uses ?? {})) {
+            const ids = (await evaluate(u, flagged)).map((r) => r.id);
+            if (!ids.length) return [];
+            params[k] = ids;
+        }
+        const rows = new Map<string, Row>();
+        for (const q of queries(s))
+            for (const r of await run(q, params)) {
+                if (typeof r.id !== "string") throw new Error("a selector query must RETURN id (a node id)");
+                if (rows.has(r.id)) continue;
+                const row: Row = { id: r.id };
+                if (r.kind != null) row.kind = String(r.kind);
+                if (r.certainty != null) {
+                    if (!CERTAINTIES.includes(r.certainty as Certainty))
+                        throw new Error(`certainty column: '${String(r.certainty)}' is not ${CERTAINTIES.join(" | ")}`);
+                    row.certainty = r.certainty as Certainty;
+                }
+                if (r.evidence != null) row.evidence = (r.evidence as unknown[]).map(String);
+                rows.set(r.id, row);
+            }
+        return [...rows.values()].sort((a, b) => cmp(a.id, b.id));
+    };
+    const union = async (ss: EsqSelector[], flagged?: string[]) => {
+        const m = new Map<string, Row>();
+        for (const s of ss) for (const r of await evaluate(s, flagged)) if (!m.has(r.id)) m.set(r.id, r);
+        return m;
+    };
+
+    // Node rows by id (locations, offsets for context), cached for the run.
+    const nodes = new Map<string, Q>();
+    const fetch = async (ids: string[]) => {
+        const missing = [...new Set(ids)].filter((id) => !nodes.has(id));
+        if (missing.length)
+            for (const r of await db.query(
+                `MATCH (n:${NODE}) WHERE n.id IN $ids RETURN n.id AS id, n.type AS type, n.name AS name, n.file AS file, n.line AS line, n.col AS col, n.endLine AS endLine, n.endCol AS endCol, n.startOffset AS s, n.endOffset AS e, n.props AS props`,
+                { ids: missing }
+            ))
+                nodes.set(r.id as string, r);
+    };
+    const loc = (id: string): EsqLocation => {
+        const n = nodes.get(id);
+        if (!n) throw new Error(`no node ${id}`);
+        const line = num(n.line);
+        const col = num(n.col);
+        const endCol = num(n.endCol);
+        return {
+            node: id,
+            type: String(n.type),
+            name: str(n.name),
+            file: str(n.file),
+            startLine: line,
+            startCol: col === null ? null : col + 1,
+            endLine: num(n.endLine),
+            endCol: endCol === null ? null : endCol + 1,
+        };
+    };
+    const props = (id: string): Q => {
+        const p = nodes.get(id)?.props;
+        return p ? JSON.parse(p as string) : {};
+    };
+    // Workflow / Action, job and step around a node (by source range in its file), innermost first.
+    const around = (id: string) =>
+        db.query(
+            `MATCH (a:${NODE} {id: $id}), (s:${NODE}) WHERE s.file = a.file AND s.type IN ['Workflow', 'Action', 'Job', 'Step'] AND s.startOffset <= a.startOffset AND s.endOffset >= a.endOffset RETURN s.id AS id, s.type AS type ORDER BY s.startOffset DESC`,
+            { id }
+        );
+    const triggersOf = async (workflows: string[]) =>
+        workflows.length
+            ? (
+                  await db.query(
+                      `MATCH (w:${NODE})-[:HAS_TRIGGER]->(t:${NODE}) WHERE w.id IN $ids RETURN DISTINCT t.name AS name`,
+                      { ids: workflows }
+                  )
+              )
+                  .map((r) => String(r.name))
+                  .sort()
+            : [];
+    // The execution context of a node: its workflow, job, step and triggers. A node inside a definition that local
+    // steps or jobs invoke (CALLS_ACTION / CALLS_WORKFLOW) runs for any of them: the triggers are those of every
+    // workflow that reaches it, transitively (`entry: any-caller`).
+    const contexts = new Map<string, Promise<Omit<EsqContext, "callString">>>();
+    const contextOf = (anchor: string) => {
+        let p = contexts.get(anchor);
+        if (!p) {
+            p = (async () => {
+                const rows = await around(anchor);
+                await fetch(rows.map((r) => r.id as string));
+                const c: Omit<EsqContext, "callString"> = { triggers: [] };
+                for (const r of rows)
+                    if (r.type !== "Action") {
+                        const k = (r.type as string).toLowerCase() as "workflow" | "job" | "step";
+                        c[k] ??= loc(r.id as string);
+                    }
+                const def = rows.find((r) => r.type === "Workflow" || r.type === "Action");
+                const workflows = new Set<string>(c.workflow ? [c.workflow.node] : []);
+                let invoked = false;
+                const seen = new Set<string>();
+                for (let todo = def ? [def.id as string] : []; todo.length;) {
+                    const d = todo.pop()!;
+                    if (seen.has(d)) continue;
+                    seen.add(d);
+                    const callers = await db.query(
+                        `MATCH (c:${NODE})-[:CALLS_ACTION|CALLS_WORKFLOW]->(d:${NODE} {id: $id}) RETURN c.id AS id`,
+                        { id: d }
+                    );
+                    for (const x of callers) {
+                        invoked = true;
+                        const up = (await around(x.id as string)).find(
+                            (r) => r.type === "Workflow" || r.type === "Action"
+                        );
+                        if (!up) continue;
+                        if (up.type === "Workflow") workflows.add(up.id as string);
+                        todo.push(up.id as string);
+                    }
+                }
+                c.triggers = await triggersOf([...workflows]);
+                if (invoked) c.entry = "any-caller";
+                return c;
+            })();
+            contexts.set(anchor, p);
+        }
+        return p;
+    };
+    // Whether an action model applies by major tag or only possibly (REFERS_TO from the `uses:` reference).
+    const majorLine = new Map<string, Promise<boolean>>();
+    const isMajorLine = (model: string) => {
+        if (!majorLine.has(model))
+            majorLine.set(
+                model,
+                db
+                    .query(`MATCH (:${NODE})-[r:REFERS_TO]->(m:${NODE} {id: $id}) RETURN r.props AS p`, { id: model })
+                    .then((rows) =>
+                        rows.some((r) => {
+                            const p = r.p ? (JSON.parse(r.p as string) as Q) : {};
+                            return p.match === "major" || p.certainty === "possible";
+                        })
+                    )
+            );
+        return majorLine.get(model)!;
+    };
+
+    const findings = new Map<string, EsqFinding>();
+    const unknowns = new Map<string, EsqUnknown>();
+    const errors: EsqResult["errors"] = [];
+    const truncated = async (ruleId: string, node: string | null, detail: string, source?: string) => {
+        const key = `${ruleId}|truncated|${node}|${detail}`;
+        await fetch([node, source].filter((x): x is string => !!x));
+        if (!unknowns.has(key))
+            unknowns.set(key, {
+                ruleId,
+                reason: "truncated",
+                ...(source && { source: loc(source) }),
+                ...(node && { end: loc(node) }),
+                boundary: { kind: "bound", detail },
+            });
+    };
+
+    type Candidate = {
+        rule: EsqRule;
+        sink: Row;
+        source?: string;
+        path?: FlowPath;
+        ids: string[]; // $path
+        uncertainty: EsqFinding["uncertainty"];
+        suppression?: EsqFinding["suppression"];
+    };
+    /** Exclusions, interceptors, then the finding (deduplicated). False when the rule's finding bound is reached. */
+    const emit = async (c: Candidate, count: { n: number }): Promise<boolean> => {
+        const r = c.rule;
+        const params: Q = { sink: c.sink.id, source: c.source, path: c.ids };
+        for (const q of r.exclusions ?? []) if ((await run(q, params)).length) return true;
+        const rows: Q[] = [];
+        for (const q of r.interceptors ?? []) rows.push(...(await run(q, params)));
+        const max = r.bounds?.maxFindings ?? DEFAULTS.maxFindings;
+        if (count.n >= max) {
+            await truncated(r.id, null, `finding bound ${max} reached`);
+            return false;
+        }
+        count.n++;
+        const t = performance.now();
+        await fetch([...c.ids, ...rows.map((x) => String(x.id)), ...(c.path?.nodes.flatMap((n) => n.context) ?? [])]);
+        const annotations = new Map<string, EsqAnnotation>();
+        for (const x of rows) {
+            if (x.id == null || x.kind == null || x.text == null)
+                throw new Error("an interceptor query must RETURN id, kind and text");
+            const a: EsqAnnotation = { kind: String(x.kind), text: String(x.text), location: loc(String(x.id)) };
+            if (x.barrier != null) a.barrier = String(x.barrier);
+            const key = `${a.location.node}\0${a.kind}\0${a.text}`;
+            if (!annotations.get(key)?.barrier) annotations.set(key, a); // a row with a barrier wins over the same without
+        }
+        const notes = [...annotations.values()].sort(
+            (a, b) =>
+                cmp(a.location.file ?? "", b.location.file ?? "") ||
+                (a.location.startLine ?? 0) - (b.location.startLine ?? 0) ||
+                (a.location.startCol ?? 0) - (b.location.startCol ?? 0) ||
+                cmp(a.kind + a.text, b.kind + b.text)
+        );
+        const uncertainty = [...c.uncertainty];
+        const barrier = notes.find((a) => a.barrier);
+        const suppression = c.suppression ?? (barrier && { by: "interceptor" as const, reason: barrier.barrier! });
+        for (const a of notes)
+            if (!a.barrier) uncertainty.push({ kind: "guard", detail: `${a.kind}: ${a.text}`, node: a.location.node });
+        const location = loc(c.sink.id);
+        const source = c.source === undefined ? undefined : loc(c.source);
+        const sinkContext = c.path?.nodes.at(-1)?.context ?? [];
+        const ctx = await contextOf(sinkContext[0] ?? c.sink.id);
+        const fg = flowGraph;
+        const related: EsqFinding["related"] = [];
+        if (source) related.push({ ...source, role: "source" });
+        if (c.path) for (const n of c.path.nodes.slice(1, -1)) related.push({ ...loc(n.id), role: "step" });
+        else for (const id of c.ids.slice(1)) related.push({ ...loc(id), role: "evidence" });
+        for (const a of notes) related.push({ ...a.location, role: "annotation" });
+        const models: EsqModel[] = [];
+        if (c.path && fg)
+            for (const m of [...new Set(c.path.edges.map((e) => e.model as string | undefined))].filter(Boolean)) {
+                const am = fg.nodes.get(m!);
+                models.push({
+                    id: m!,
+                    action: String(am?.props.action ?? ""),
+                    version: String(am?.props.version ?? ""),
+                    provenance: String(am?.props.provenance ?? ""),
+                });
+            }
+        models.sort((a, b) => cmp(a.id, b.id));
+        const { confidence: conf, status } = confidence(uncertainty);
+        const locKey = location.file
+            ? `${location.file}:${location.startLine}:${location.startCol}-${location.endLine}:${location.endCol}`
+            : location.node;
+        const dedupKey = `${r.id}|${locKey}|${c.source ?? ""}`;
+        const finding: EsqFinding = {
+            id: sha(dedupKey),
+            ruleId: r.id,
+            ruleKind: r.kind,
+            severity: r.severity,
+            confidence: conf,
+            status,
+            message: r.message,
+            location,
+            ...(source && { source }),
+            related,
+            context: { ...ctx, callString: sinkContext },
+            evidence: {
+                ...(c.sink.kind !== undefined && { kind: c.sink.kind }),
+                certainty: c.path?.certainty ?? c.sink.certainty ?? "definite",
+                ...(c.path && {
+                    path: {
+                        nodes: c.path.nodes.map((n) => ({ ...loc(n.id), context: n.context })),
+                        edges: c.path.edges.map(pathEdge),
+                    },
+                }),
+                ...(c.path && fg && { landing: fg.boundary(c.sink.id, "forward") }),
+                ...(!c.path && c.ids.length > 1 && { nodes: c.ids.slice(1).map(loc) }),
+                ...(c.path && {
+                    resources: c.path.nodes
+                        .filter((n) => n.type === "ResourceVersion")
+                        .map((n) => {
+                            const p = props(n.id);
+                            const res = typeof p.resource === "string" ? p.resource : null;
+                            return {
+                                node: n.id,
+                                resource: res,
+                                kind: res && fg ? str(fg.nodes.get(res)?.props.kind) : null,
+                                name: n.name,
+                                certainty: String(p.certainty ?? "definite"),
+                            };
+                        }),
+                }),
+            },
+            provenance: { kind: models.length ? "summary" : "native", models },
+            uncertainty,
+            annotations: notes,
+            explanation: r.invariant,
+            remediation: r.remediation,
+            ...(suppression && { suppression }),
+            dedupKey,
+        };
+        const old = findings.get(dedupKey);
+        if (!old || better(finding, old)) findings.set(dedupKey, finding);
+        normalizing += performance.now() - t;
+        return true;
+    };
+
+    const graphRule = async (r: EsqGraphRule, flagged?: string[]) => {
+        const count = { n: 0 };
+        for (const row of (await union(list(r.match), flagged)).values()) {
+            const uncertainty: EsqFinding["uncertainty"] = [];
+            if (row.certainty && row.certainty !== "definite")
+                uncertainty.push({ kind: row.certainty, detail: `the rule's query reports ${row.certainty}` });
+            if (!(await emit({ rule: r, sink: row, ids: [row.id, ...(row.evidence ?? [])], uncertainty }, count)))
+                return;
+        }
+    };
+
+    const flowRule = async (r: EsqFlowRule, flagged?: string[]) => {
+        const fg = (flowGraph ??= await FlowGraph.fromDb(db));
+        const sources = await union(list(r.sources), flagged);
+        const sinks = await union(list(r.sinks), flagged);
+        const barriers = new Map<string, string>();
+        for (const b of r.barriers ?? [])
+            for (const row of await evaluate(b, flagged)) if (!barriers.has(row.id)) barriers.set(row.id, b.reason);
+        if (!sources.size || (!sinks.size && !r.unknowns?.length)) return;
+        const b = { ...DEFAULTS, ...r.bounds };
+        const accept = r.accept ?? "possible";
+        let states = 0;
+        const count = { n: 0 };
+        const to = [...sinks.keys()];
+        const trace = (from: string, extra: { to?: string[]; avoid?: string[]; maxCertainty: Certainty }) => {
+            const res = fg.trace({
+                from: [from],
+                maxDepth: b.maxDepth,
+                maxCallDepth: b.maxCallDepth,
+                maxPaths: Infinity,
+                summaries: r.summaries,
+                maxStates: Math.max(1, b.maxStates - states),
+                ...extra,
+            });
+            states += res.states;
+            return res;
+        };
+        for (const s of sources.keys()) {
+            if (states >= b.maxStates) {
+                await truncated(
+                    r.id,
+                    null,
+                    `state budget ${b.maxStates} reached; sources from ${s} on not searched`,
+                    s
+                );
+                break;
+            }
+            const avoid = [...barriers.keys()];
+            const incomplete = new Map<string, string>(); // node -> first bound or refusal hit there
+            const note = (res: ReturnType<typeof trace>) => {
+                for (const x of res.incomplete) if (!incomplete.has(x.node)) incomplete.set(x.node, x.reason);
+            };
+            // Best path per sink: the accepted certainty first, then stricter levels while a weaker path could improve.
+            // A source that is itself a sink is a finding with a 0-edge path.
+            const best = new Map<string, FlowPath>();
+            if (sinks.has(s)) {
+                const n = fg.nodes.get(s)!;
+                best.set(s, {
+                    nodes: [{ id: s, type: n.type, name: n.name, file: n.file, line: n.line, col: n.col, context: [] }],
+                    edges: [],
+                    hops: 0,
+                    certainty: "definite",
+                    contextDependent: false,
+                    end: fg.boundary(s, "forward"),
+                });
+            }
+            if (to.length)
+                for (const level of CERTAINTIES.slice(0, RANK[accept] + 1).reverse()) {
+                    if (level !== accept && ![...best.values()].some((p) => RANK[p.certainty] > RANK[level])) continue;
+                    const res = trace(s, { to, avoid, maxCertainty: level });
+                    note(res);
+                    for (const p of res.paths) {
+                        const sink = p.nodes.at(-1)!.id;
+                        const cur = best.get(sink);
+                        if (
+                            !cur ||
+                            RANK[p.certainty] < RANK[cur.certainty] ||
+                            (p.certainty === cur.certainty && p.hops < cur.hops)
+                        )
+                            best.set(sink, p);
+                    }
+                }
+            // Flows that reach a sink only through a barrier: reported, suppressed with the barrier's reason.
+            const barred = new Map<string, FlowPath>();
+            if (avoid.length && to.length) {
+                const res = trace(s, { to, maxCertainty: accept });
+                note(res);
+                for (const p of res.paths) if (!best.has(p.nodes.at(-1)!.id)) barred.set(p.nodes.at(-1)!.id, p);
+            }
+            if (r.unknowns?.length) {
+                const res = trace(s, { avoid, maxCertainty: accept });
+                note(res);
+                for (const p of res.paths)
+                    if ((r.unknowns as string[]).includes(p.end.kind)) {
+                        const end = p.nodes.at(-1)!.id;
+                        await fetch([s, end]);
+                        const key = `${r.id}|opaque|${s}|${end}|${p.end.kind}`;
+                        unknowns.set(key, {
+                            ruleId: r.id,
+                            reason: "opaque",
+                            source: loc(s),
+                            end: loc(end),
+                            boundary: p.end,
+                        });
+                    }
+            }
+            const exhausted = states >= b.maxStates;
+            for (const [node, reason] of incomplete) await truncated(r.id, node, reason, s);
+            for (const [sink, p] of [...best, ...barred].sort((x, y) => cmp(x[0], y[0]))) {
+                const u = pathUncertainty(p, incomplete, exhausted);
+                for (const m of new Set(p.edges.map((e) => e.model as string | undefined)))
+                    if (m && (await isMajorLine(m)))
+                        u.push({
+                            kind: "major-line",
+                            detail: `action summary ${m} applies by major tag or only possibly`,
+                            node: m,
+                        });
+                const bar = barred.has(sink) ? p.nodes.find((n) => barriers.has(n.id)) : undefined;
+                const ok = await emit(
+                    {
+                        rule: r,
+                        sink: sinks.get(sink)!,
+                        source: s,
+                        path: p,
+                        ids: p.nodes.map((n) => n.id),
+                        uncertainty: u,
+                        ...(bar && { suppression: { by: "barrier" as const, reason: barriers.get(bar.id)! } }),
+                    },
+                    count
+                );
+                if (!ok) return;
+            }
+        }
+    };
+
+    // Rules in id order, each after the rules its `after` names (validated acyclic when the pack loads).
+    const byId = new Map(rules.map((r) => [r.id, r]));
+    const order: EsqRule[] = [];
+    const placed = new Set<string>();
+    const place = (r: EsqRule) => {
+        if (placed.has(r.id)) return;
+        placed.add(r.id);
+        for (const a of r.after ?? []) if (byId.has(a)) place(byId.get(a)!);
+        order.push(r);
+    };
+    [...rules].sort((a, b) => cmp(a.id, b.id)).forEach(place);
+    for (const r of order)
+        try {
+            let flagged: string[] | undefined;
+            if (r.after) {
+                const missing = r.after.filter((a) => !byId.has(a) || errors.some((e) => e.ruleId === a));
+                if (missing.length) throw new Error(`'after' rule(s) ${missing.join(", ")} did not run`);
+                flagged = [
+                    ...new Set(
+                        [...findings.values()]
+                            .filter((f) => r.after!.includes(f.ruleId) && !f.suppression)
+                            .map((f) => f.location.node)
+                    ),
+                ].sort();
+            }
+            await (r.kind === "graph" ? graphRule(r, flagged) : flowRule(r, flagged));
+        } catch (e) {
+            errors.push({ ruleId: r.id, message: (e as Error).message });
+        }
+    // Rules that ran only because a selected rule chains after them are not reported.
+    const report = new Set(o.report ?? rules.map((r) => r.id));
+
+    const t = performance.now();
+    const out: EsqResult = {
+        tool: { name: "espyal", version: VERSION, queryApi: QUERY_API },
+        pack: o.pack ?? { name: "(none)", version: "(none)" },
+        graphSchema: Number(schema),
+        rules: rules
+            .filter((r) => report.has(r.id))
+            .map(ruleMeta)
+            .sort((a, b) => cmp(a.id, b.id)),
+        findings: [...findings.values()]
+            .filter((f) => report.has(f.ruleId))
+            .sort(
+                (a, b) =>
+                    cmp(a.location.file ?? "\uffff", b.location.file ?? "\uffff") ||
+                    (a.location.startLine ?? 0) - (b.location.startLine ?? 0) ||
+                    (a.location.startCol ?? 0) - (b.location.startCol ?? 0) ||
+                    cmp(a.ruleId, b.ruleId) ||
+                    cmp(a.id, b.id)
+            ),
+        unknowns: [...unknowns.values()]
+            .filter((u) => report.has(u.ruleId))
+            .sort(
+                (a, b) =>
+                    cmp(a.ruleId, b.ruleId) ||
+                    cmp(a.reason, b.reason) ||
+                    cmp(a.end?.file ?? "\uffff", b.end?.file ?? "\uffff") ||
+                    (a.end?.startLine ?? 0) - (b.end?.startLine ?? 0) ||
+                    (a.end?.startCol ?? 0) - (b.end?.startCol ?? 0) ||
+                    cmp(JSON.stringify(a), JSON.stringify(b))
+            ),
+        errors,
+    };
+    normalizing += performance.now() - t;
+    if (o.timings) {
+        o.timings.normalizationMs = normalizing;
+        o.timings.analysisMs = performance.now() - t0 - normalizing;
+    }
+    return out;
+}
+
+/** The kept one of two findings with one dedup key: unsuppressed, then more confident, then the shorter path. */
+function better(a: EsqFinding, b: EsqFinding): boolean {
+    if (!a.suppression !== !b.suppression) return !a.suppression;
+    const lv = { high: 0, medium: 1, low: 2 };
+    if (lv[a.confidence] !== lv[b.confidence]) return lv[a.confidence] < lv[b.confidence];
+    const hops = (f: EsqFinding) => f.evidence.path?.edges.length ?? 0;
+    return hops(a) !== hops(b) ? hops(a) < hops(b) : cmp(JSON.stringify(a), JSON.stringify(b)) < 0;
+}
+
+/** The uncertainties a flow path carries: its certainty, summary edges, unknown callers, assumed checkouts, and a bound
+ * hit on one of its nodes (or the rule's state budget exhausted while searching from its source). */
+function pathUncertainty(p: FlowPath, incomplete: Map<string, string>, exhausted: boolean): EsqFinding["uncertainty"] {
+    const u: EsqFinding["uncertainty"] = [];
+    if (p.certainty !== "definite")
+        u.push({ kind: p.certainty, detail: `the weakest edge on the path is ${p.certainty}` });
+    const summary = [...new Set(p.edges.filter((e) => e.source === "summary").map((e) => String(e.model)))];
+    if (summary.length) u.push({ kind: "summary", detail: `edges from action summaries: ${summary.join(", ")}` });
+    const lost = p.edges.find((e) => e.unknownCaller);
+    if (lost)
+        u.push({
+            kind: "unknown-caller",
+            detail: "the path returns to a caller the traversal does not know",
+            node: lost.to,
+        });
+    const ws = p.edges.find((e) => e.workspace === "assumed-checkout");
+    if (ws)
+        u.push({
+            kind: "assumed-checkout",
+            detail: "a repository file is assumed checked out as in the snapshot",
+            node: ws.to,
+        });
+    for (const n of p.nodes)
+        if (incomplete.has(n.id)) {
+            u.push({ kind: "truncated", detail: incomplete.get(n.id)!, node: n.id });
+            break;
+        }
+    if (exhausted)
+        u.push({ kind: "truncated", detail: "the rule's state budget ran out while searching from this source" });
+    return u;
+}
+
+function pathEdge(e: PathEdge): EsqPathEdge {
+    const out: EsqPathEdge = {
+        from: e.from,
+        to: e.to,
+        kind: str(e.kind),
+        via: str(e.via),
+        certainty: ((e.certainty as Certainty) ?? "definite") as Certainty,
+    };
+    if (e.call !== undefined) out.call = String(e.call);
+    if (e.site !== undefined) out.site = String(e.site);
+    if (e.source !== undefined) out.source = String(e.source);
+    if (e.model !== undefined) out.model = String(e.model);
+    if (Array.isArray(e.rule)) out.rule = e.rule.map(String);
+    if (e.unknownCaller) out.unknownCaller = true;
+    if (e.workspace !== undefined) out.workspace = String(e.workspace);
+    return out;
+}

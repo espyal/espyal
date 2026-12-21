@@ -5,6 +5,17 @@
     "type": "module",
     "main": "build/index.js",
     "types": "build/index.d.ts",
+    "exports": {
+        ".": {
+            "types": "./build/index.d.ts",
+            "default": "./build/index.js"
+        },
+        "./query": {
+            "types": "./build/query/api.d.ts",
+            "default": "./build/query/api.js"
+        },
+        "./package.json": "./package.json"
+    },
     "bin": {
         "espyal": "build/cli.js"
     },
@@ -16,7 +27,8 @@
         "build": "rm -rf build/ && tsc",
         "test": "vitest run",
         "lint": "eslint src test && prettier --check src test",
-        "format": "prettier --write src test"
+        "format": "prettier --write src test",
+        "prepare": "npm run build"
     },
     "author": "Shriyans Sudhi",
     "license": "MIT",

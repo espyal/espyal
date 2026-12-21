@@ -1,0 +1,28 @@
+import type { EsqFlowRule, EsqGraphRule } from "espyal/query";
+import { interpolations, meta } from "../../lib/common.esq";
+
+export default [
+    {
+        ...meta,
+        id: "test/chained",
+        kind: "graph",
+        name: "Sinks the flow rule flagged",
+        after: ["test/flow"],
+        match: { cypher: "MATCH (n:Node) WHERE n.id IN $flagged RETURN n.id AS id" },
+    } satisfies EsqGraphRule,
+    {
+        ...meta,
+        id: "test/zero-hop",
+        kind: "flow",
+        name: "Sources that are sinks",
+        sources: interpolations,
+        sinks: interpolations,
+    } satisfies EsqFlowRule,
+    {
+        ...meta,
+        id: "test/in-action",
+        kind: "graph",
+        name: "Interpolations in a local action",
+        match: { cypher: "MATCH (n:Node {type: 'Interpolation'}) WHERE n.file ENDS WITH 'action.yml' RETURN n.id AS id" },
+    } satisfies EsqGraphRule,
+];

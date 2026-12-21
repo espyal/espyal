@@ -1,0 +1,18 @@
+import type { EsqGraphRule, EsqSelector } from "espyal/query";
+import { meta } from "../../lib/common.esq";
+
+const workflows: EsqSelector = { cypher: "MATCH (w:Node {type: 'Workflow'}) RETURN w.id AS id" };
+
+export default {
+    ...meta,
+    id: "test/trigger",
+    kind: "graph",
+    name: "Issue triggers",
+    severity: "low",
+    match: {
+        cypher: "MATCH (w:Node)-[:HAS_TRIGGER]->(t:Node {type: 'Trigger'}) WHERE w.id IN $wf AND t.name STARTS WITH 'issue' RETURN t.id AS id, [w.id] AS evidence, 'trigger' AS kind",
+        uses: { wf: workflows },
+    },
+    requires: { nodeTypes: ["Workflow", "Trigger"], relationships: ["HAS_TRIGGER"] },
+    ruleset: ["structure"],
+} satisfies EsqGraphRule;

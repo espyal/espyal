@@ -59,49 +59,62 @@ export class GraphDb {
         const db = new lbug.Database(path, BUFFER_POOL, true, false, MAX_DB_SIZE);
         const out = new GraphDb(db, new lbug.Connection(db, 2));
         try {
-            // One checkpoint at the end; checkpointing after every COPY made TaintWire's save() ~4x slower.
-            await out.query("CALL auto_checkpoint=false");
-            const cols = (c: object) =>
-                Object.entries(c)
-                    .map(([k, t]) => `${k} ${t}`)
-                    .join(", ");
-            await out.query(`CREATE NODE TABLE ${NODE}(${cols(NODE_COLUMNS)})`);
-            await out.query(`CREATE NODE TABLE ${SOURCE}(path STRING PRIMARY KEY, code STRING)`);
-            await out.query(`CREATE NODE TABLE ${META}(key STRING PRIMARY KEY, value STRING)`);
-            for (const rel of RELATIONS)
-                await out.query(`CREATE REL TABLE ${rel}(FROM ${NODE} TO ${NODE}, ${cols(REL_COLUMNS)})`);
-            const ret = (c: object) =>
-                Object.keys(c)
-                    .map((k) => `r.${k}`)
-                    .join(", ");
-            await out.batched(`COPY ${NODE} FROM (UNWIND $rows AS r RETURN ${ret(NODE_COLUMNS)})`, [
-                ...g.nodes.values(),
-            ]);
-            await out.batched(`COPY ${SOURCE} FROM (UNWIND $rows AS r RETURN r.path, r.text)`, sources);
-            await out.batched(
-                `COPY ${META} FROM (UNWIND $rows AS r RETURN r.key, r.value)`,
-                Object.entries({
-                    ...meta,
-                    schemaVersion: SCHEMA_VERSION,
-                    shellParser: SHELL_PARSER,
-                    jsParser: JS_PARSER,
-                    actionModels: ACTION_MODELS,
-                }).map(([key, value]) => ({
-                    key,
-                    value: String(value),
-                }))
-            );
-            for (const rel of RELATIONS) {
-                const rows = g.edges.filter((e) => e.rel === rel);
-                await out.batched(
-                    `COPY ${rel} FROM (UNWIND $rows AS r RETURN r.from, r.to, ${ret(REL_COLUMNS)})`,
-                    rows
-                );
-            }
-            await out.query("CHECKPOINT");
+            await out.load(g, sources, meta);
         } finally {
             await out.close();
         }
+    }
+
+    /** A database in memory holding the graph (`espyal scan` without `--db`): nothing is written to disk. Writable, as
+     * LadybugDB has no read-only in-memory mode; query packs run only read-only Cypher (checked when they load). */
+    static async memory(g: Graph, sources: Source[], meta: Record<string, string | number>): Promise<GraphDb> {
+        const db = new lbug.Database(":memory:", BUFFER_POOL, true, false, MAX_DB_SIZE);
+        const out = new GraphDb(db, new lbug.Connection(db, 2));
+        try {
+            await out.load(g, sources, meta);
+        } catch (e) {
+            await out.close();
+            throw e;
+        }
+        return out;
+    }
+
+    private async load(g: Graph, sources: Source[], meta: Record<string, string | number>) {
+        // One checkpoint at the end; checkpointing after every COPY made TaintWire's save() ~4x slower.
+        await this.query("CALL auto_checkpoint=false");
+        const cols = (c: object) =>
+            Object.entries(c)
+                .map(([k, t]) => `${k} ${t}`)
+                .join(", ");
+        await this.query(`CREATE NODE TABLE ${NODE}(${cols(NODE_COLUMNS)})`);
+        await this.query(`CREATE NODE TABLE ${SOURCE}(path STRING PRIMARY KEY, code STRING)`);
+        await this.query(`CREATE NODE TABLE ${META}(key STRING PRIMARY KEY, value STRING)`);
+        for (const rel of RELATIONS)
+            await this.query(`CREATE REL TABLE ${rel}(FROM ${NODE} TO ${NODE}, ${cols(REL_COLUMNS)})`);
+        const ret = (c: object) =>
+            Object.keys(c)
+                .map((k) => `r.${k}`)
+                .join(", ");
+        await this.batched(`COPY ${NODE} FROM (UNWIND $rows AS r RETURN ${ret(NODE_COLUMNS)})`, [...g.nodes.values()]);
+        await this.batched(`COPY ${SOURCE} FROM (UNWIND $rows AS r RETURN r.path, r.text)`, sources);
+        await this.batched(
+            `COPY ${META} FROM (UNWIND $rows AS r RETURN r.key, r.value)`,
+            Object.entries({
+                ...meta,
+                schemaVersion: SCHEMA_VERSION,
+                shellParser: SHELL_PARSER,
+                jsParser: JS_PARSER,
+                actionModels: ACTION_MODELS,
+            }).map(([key, value]) => ({
+                key,
+                value: String(value),
+            }))
+        );
+        for (const rel of RELATIONS) {
+            const rows = g.edges.filter((e) => e.rel === rel);
+            await this.batched(`COPY ${rel} FROM (UNWIND $rows AS r RETURN r.from, r.to, ${ret(REL_COLUMNS)})`, rows);
+        }
+        await this.query("CHECKPOINT");
     }
 
     /** Run an openCypher query; returns the last statement's rows. */
@@ -114,6 +127,16 @@ export class GraphDb {
             return await all[all.length - 1].getAll();
         } finally {
             for (const r of all) r.close();
+        }
+    }
+
+    /** Compile `cypher` without running it: the error message, or null when it compiles. */
+    async check(cypher: string): Promise<string | null> {
+        try {
+            const stmt = await this.conn.prepare(cypher);
+            return stmt.isSuccess() ? null : stmt.getErrorMessage();
+        } catch (e) {
+            return (e as Error).message;
         }
     }
 

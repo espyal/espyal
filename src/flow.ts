@@ -48,6 +48,11 @@ export type TraceOptions = {
     maxDepth?: number; // hops
     maxCallDepth?: number; // call-string length
     maxPaths?: number;
+    // Additive filters for rule execution (Phase 8); absent, the search is unchanged.
+    avoid?: string[]; // nodes never entered (a rule's barriers: exact cuts)
+    maxCertainty?: FlowPath["certainty"]; // edges weaker than this are not followed
+    summaries?: boolean; // false: edges an action summary contributed (`source: "summary"`) are not followed
+    maxStates?: number; // stop the search when this many states are visited (reported in `incomplete`)
 };
 export type TraceResult = {
     direction: "forward" | "backward";
@@ -180,6 +185,10 @@ export class FlowGraph {
         const maxCall = o.maxCallDepth ?? 8;
         const maxPaths = o.maxPaths ?? 200;
         const context = o.context ?? [];
+        const avoid = new Set(o.avoid);
+        const weakest = RANK[o.maxCertainty ?? "possible"];
+        const maxStates = o.maxStates ?? Infinity;
+        let exhausted = false;
 
         type State = { node: string; stack: string[]; depth: number; prev: string | null; edge: PathEdge | null };
         const seen = new Map<string, State>();
@@ -199,7 +208,7 @@ export class FlowGraph {
         };
         const bounded = new Map<string, string>(); // state key -> the bound that stopped it
         const ends = new Map<string, string>(); // end node -> state key (first = shortest)
-        for (let qi = 0; qi < queue.length; qi++) {
+        for (let qi = 0; qi < queue.length && !exhausted; qi++) {
             const k = queue[qi];
             const st = seen.get(k)!;
             if (targets?.has(st.node) && st.prev !== null) {
@@ -213,6 +222,9 @@ export class FlowGraph {
                 if (!bounded.has(k)) bounded.set(k, reason);
             };
             for (const e of edges) {
+                if (avoid.has(forward ? e.to : e.from)) continue;
+                if (RANK[(e.props.certainty as FlowPath["certainty"]) ?? "definite"] > weakest) continue;
+                if (o.summaries === false && e.props.source === "summary") continue;
                 const call = e.props.call as string | undefined;
                 const site = e.props.site as string;
                 const chain = (e.props.sites as string[] | undefined) ?? [site];
@@ -262,6 +274,11 @@ export class FlowGraph {
                 const next = forward ? e.to : e.from;
                 const nk = keyOf(next, stack);
                 if (seen.has(nk)) continue;
+                if (seen.size >= maxStates) {
+                    stop(`state budget ${maxStates} reached`);
+                    exhausted = true;
+                    break;
+                }
                 const edge: PathEdge = { from: e.from, to: e.to, key: e.key, ...e.props };
                 if (unknownCaller) edge.unknownCaller = true;
                 // Into or out of a repository script: assumed to be in the runner's workspace as in the snapshot.

@@ -1,0 +1,3 @@
+import { execSync } from "node:child_process";
+import { meta } from "../lib/meta.esq";
+export default { ...meta, id: "hostile/child", description: String(execSync("id")) };

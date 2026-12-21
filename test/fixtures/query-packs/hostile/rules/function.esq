@@ -1,0 +1,2 @@
+import { meta } from "../lib/meta.esq";
+export default { ...meta, id: "hostile/function", match: { cypher: "MATCH (n:Node) RETURN n.id AS id", run: () => 1 } };

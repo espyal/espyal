@@ -1,0 +1,27 @@
+// Synthetic selectors for Espyal's own tests: they exercise the query interface, not a security property.
+import type { EsqBarrier, EsqRuleBase, EsqSelector } from "espyal/query";
+
+const node = (v: string, type: string): string => `(${v}:Node {type: '${type}'})`;
+
+export const title: EsqSelector = {
+    cypher: `MATCH ${node("n", "ContextProperty")} WHERE n.name = 'github.event.issue.title' RETURN n.id AS id, 'title' AS kind`,
+};
+export const interpolations: EsqSelector = {
+    cypher: `MATCH ${node("n", "Interpolation")} WHERE n.language = 'bash' RETURN n.id AS id`,
+};
+export const line10: EsqBarrier = {
+    cypher: `MATCH ${node("n", "Expression")} WHERE n.line = 10 RETURN n.id AS id`,
+    reason: "test barrier: the expression on line 10",
+};
+// The step around the sink, and its condition: a guard, not a barrier.
+export const guard = `MATCH (s:Node {id: $sink}), ${node("st", "Step")}-[:HAS_CONDITION]->(c:Node) WHERE st.file = s.file AND st.startOffset <= s.startOffset AND st.endOffset >= s.endOffset RETURN c.id AS id, 'guard' AS kind, c.value AS text`;
+export const singleQuoted = `MATCH (n:Node) WHERE n.id IN $path AND n.type = 'Interpolation' AND n.props CONTAINS '"quoting":"single"' RETURN n.id AS id, 'quoting' AS kind, 'single-quoted' AS text, 'test barrier: single quotes' AS barrier`;
+
+export const meta = {
+    severity: "medium",
+    message: "test message",
+    description: "Synthetic rule exercising the query interface.",
+    invariant: "A test invariant.",
+    remediation: "Nothing to fix: a test.",
+    references: ["https://example.invalid/test"],
+} satisfies Partial<EsqRuleBase>;

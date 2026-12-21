@@ -1,0 +1,11 @@
+export const meta = {
+    kind: "graph",
+    name: "n",
+    message: "m",
+    description: "d",
+    severity: "info",
+    invariant: "i",
+    remediation: "r",
+    references: ["https://example.invalid/"],
+    match: { cypher: "MATCH (n:Node {type: 'Workflow'}) RETURN n.id AS id" },
+};

@@ -1,0 +1,3 @@
+import { readFileSync } from "node:fs";
+import { meta } from "../lib/meta.esq";
+export default { ...meta, id: "hostile/fs", description: readFileSync("/etc/hostname", "utf8") };

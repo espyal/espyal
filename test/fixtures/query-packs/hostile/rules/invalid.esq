@@ -1,0 +1,15 @@
+import { meta } from "../lib/meta.esq";
+const loop: { cypher: string; uses: Record<string, unknown> } = { cypher: "MATCH (n:Node) WHERE n.id IN $self RETURN n.id AS id", uses: {} };
+loop.uses.self = loop;
+export default [
+    { ...meta, id: "hostile/write", match: { cypher: "MATCH (n:Node) SET n.name = 'x' RETURN n.id AS id" } },
+    { ...meta, id: "hostile/two", match: { cypher: "MATCH (n:Node) RETURN n.id AS id; MATCH (m:Node) RETURN m.id AS id" } },
+    { ...meta, id: "hostile/call", match: { cypher: "CALL show_tables() RETURN *" } },
+    { ...meta, id: "hostile/unbound", match: { cypher: "MATCH (n:Node) WHERE n.id IN $x RETURN n.id AS id" } },
+    { ...meta, id: "hostile/cycle", match: loop },
+    { ...meta, id: "hostile/no-id", match: { cypher: "MATCH (n:Node) RETURN n.name AS name" } },
+    { ...meta, id: "hostile/param", interceptors: ["MATCH (n:Node {id: $source}) RETURN n.id AS id, 'k' AS kind, 't' AS text"] },
+    { ...meta, id: "hostile/meta", references: [], severity: "severe" },
+    { ...meta, id: "hostile/flagged", match: { cypher: "MATCH (n:Node) WHERE n.id IN $flagged RETURN n.id AS id" } },
+    { ...meta, id: "hostile/end", kind: "flow", match: undefined, sources: meta.match, sinks: meta.match, unknowns: ["nowhere"] },
+];

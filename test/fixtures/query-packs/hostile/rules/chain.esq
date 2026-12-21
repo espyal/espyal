@@ -1,0 +1,6 @@
+import { meta } from "../lib/meta.esq";
+export default [
+    { ...meta, id: "hostile/a", after: ["hostile/b"] },
+    { ...meta, id: "hostile/b", after: ["hostile/a"] },
+    { ...meta, id: "hostile/c", after: ["hostile/nope"] },
+];

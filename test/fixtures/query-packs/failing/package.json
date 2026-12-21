@@ -1,0 +1,1 @@
+{ "name": "failing-pack", "version": "0.0.1", "private": true, "type": "module", "espyal": { "queryApi": 1, "graphSchema": [7] } }
