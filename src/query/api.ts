@@ -168,7 +168,9 @@ export const ANNOTATION_PARAMS = { flow: ["sink", "source", "path"], graph: ["si
  * A set of graph nodes, chosen by read-only Cypher over the single `Node` table and its relationship tables. Each
  * query must `RETURN` a column `id` (a node id). Optional columns: `kind` (a short label for the row, shown in
  * findings), `certainty` (`definite | conditional | possible`, for a graph rule whose fact is itself uncertain) and
- * `evidence` (a list of node ids, a graph rule finding's related locations). Rows of all queries are merged by `id`
+ * `evidence` (a list of node ids, a graph rule finding's related locations) and `anchor` (a node id: the finding's
+ * primary location when it is not the row's node, e.g. the `${{ }}` Expression of a sink Interpolation that spans a
+ * multi-line command; the row's node becomes a related location). Rows of all queries are merged by `id`
  * (first row wins). Writes, `CALL`, `LOAD`, `COPY`, `EXPORT` and several statements in one string are refused when
  * the pack loads.
  */

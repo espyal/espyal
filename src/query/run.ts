@@ -96,7 +96,7 @@ export async function openRepository(dir: string): Promise<QueryTarget & { db: G
     return { db, flow: FlowGraph.fromGraph(graph) };
 }
 
-type Row = { id: string; kind?: string; certainty?: Certainty; evidence?: string[] };
+type Row = { id: string; kind?: string; certainty?: Certainty; evidence?: string[]; anchor?: string };
 type Q = Record<string, unknown>;
 const str = (x: unknown) => (x === null || x === undefined ? null : String(x));
 const num = (x: unknown) => (x === null || x === undefined ? null : Number(x));
@@ -179,6 +179,7 @@ export async function runRules(
                     row.certainty = r.certainty as Certainty;
                 }
                 if (r.evidence != null) row.evidence = (r.evidence as unknown[]).map(String);
+                if (r.anchor != null) row.anchor = String(r.anchor);
                 rows.set(r.id, row);
             }
         return [...rows.values()].sort((a, b) => cmp(a.id, b.id));
@@ -341,7 +342,12 @@ export async function runRules(
         }
         count.n++;
         const t = performance.now();
-        await fetch([...c.ids, ...rows.map((x) => String(x.id)), ...(c.path?.nodes.flatMap((n) => n.context) ?? [])]);
+        await fetch([
+            ...c.ids,
+            ...(c.sink.anchor ? [c.sink.anchor] : []),
+            ...rows.map((x) => String(x.id)),
+            ...(c.path?.nodes.flatMap((n) => n.context) ?? []),
+        ]);
         const annotations = new Map<string, EsqAnnotation>();
         for (const x of rows) {
             if (x.id == null || x.kind == null || x.text == null)
@@ -363,7 +369,7 @@ export async function runRules(
         const suppression = c.suppression ?? (barrier && { by: "interceptor" as const, reason: barrier.barrier! });
         for (const a of notes)
             if (!a.barrier) uncertainty.push({ kind: "guard", detail: `${a.kind}: ${a.text}`, node: a.location.node });
-        const location = loc(c.sink.id);
+        const location = loc(c.sink.anchor ?? c.sink.id);
         const source = c.source === undefined ? undefined : loc(c.source);
         const sinkContext = c.path?.nodes.at(-1)?.context ?? [];
         const ctx = await contextOf(sinkContext[0] ?? c.sink.id);
@@ -376,6 +382,7 @@ export async function runRules(
         const related: EsqFinding["related"] = [];
         if (source) related.push({ ...source, role: "source" });
         if (c.path) for (const n of c.path.nodes.slice(1, -1)) related.push({ ...loc(n.id), role: "step" });
+        if (c.sink.anchor && c.sink.anchor !== c.sink.id) related.push({ ...loc(c.sink.id), role: "step" });
         else for (const id of c.ids.slice(1)) related.push({ ...loc(id), role: "evidence" });
         for (const a of notes) related.push({ ...a.location, role: "annotation" });
         const models: EsqModel[] = [];

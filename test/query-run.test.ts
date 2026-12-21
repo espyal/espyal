@@ -53,6 +53,20 @@ describe("running rules", () => {
         expect(f.context.workflow).toBeUndefined();
     });
 
+    it("anchor: a sink row's `anchor` is the primary location, the flow's end a related location", async () => {
+        const anchored = {
+            ...rules.find((r) => r.id === "test/definite")!,
+            id: "test/anchored",
+            sinks: {
+                cypher: `MATCH (i:Node {type: 'Interpolation'}), (e:Node {type: 'Expression'}) WHERE i.language = 'bash' AND i.props CONTAINS concat('"expression":"', e.id, '"') RETURN i.id AS id, e.id AS anchor`,
+            },
+        } as EsqRule;
+        const [f] = (await runRules(target, [anchored])).findings;
+        expect(f.location).toMatchObject({ type: "Expression", startLine: 8 });
+        expect(f.related.at(-1)).toMatchObject({ type: "Interpolation", role: "step", startLine: 8 });
+        expect(f.evidence.path!.nodes.at(-1)!.type).toBe("Interpolation");
+    });
+
     it("graph rules: every row a finding, with evidence nodes, `uses` binding and the workflow's context", () => {
         const fs = of("test/trigger");
         expect(fs.map((f) => f.location.name)).toEqual(["issues", "issue_comment"]);
