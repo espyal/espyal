@@ -419,6 +419,7 @@ export type UncertaintyKind =
     | "major-line"
     | "unknown-caller"
     | "assumed-checkout"
+    | "any-caller"
     | "guard"
     | "truncated";
 

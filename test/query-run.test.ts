@@ -49,6 +49,7 @@ describe("running rules", () => {
         } as EsqRule;
         const [f] = (await runRules(target, [inAction])).findings;
         expect(f.context).toMatchObject({ entry: "any-caller", triggers: ["push", "workflow_dispatch"] });
+        expect(f).toMatchObject({ confidence: "medium", status: "possible" });
         expect(f.context.workflow).toBeUndefined();
     });
 
@@ -94,7 +95,7 @@ describe("running rules", () => {
             "quoting: single-quoted [barrier]",
         ]);
         expect(f.uncertainty.map((u) => u.kind)).toEqual(["guard"]);
-        expect(f).toMatchObject({ confidence: "medium", status: "possible" });
+        expect(f).toMatchObject({ confidence: "medium", status: "confirmed" });
     });
 
     it("exclusions drop findings", () => {
@@ -115,7 +116,7 @@ describe("running rules", () => {
         const f = at("test/flow", 22);
         expect(f.provenance.kind).toBe("summary");
         expect(f.provenance.models).toMatchObject([{ action: "actions/download-artifact", version: "v8.0.2" }]);
-        expect(f).toMatchObject({ confidence: "medium", status: "confirmed" });
+        expect(f).toMatchObject({ confidence: "high", status: "confirmed" }); // a summary of a pinned version
         expect(lines(of("test/no-summaries"))).toEqual([8, 10, 13, 15]);
     });
 
@@ -168,6 +169,7 @@ describe("running rules", () => {
     it("context of a definition analysed for any caller: the callers' workflows' triggers", () => {
         const [f] = of("test/in-action");
         expect(f.context).toMatchObject({ entry: "any-caller", triggers: ["push", "workflow_dispatch"] });
+        expect(f).toMatchObject({ confidence: "medium", status: "possible" });
         expect(f.context.workflow).toBeUndefined();
     });
 
@@ -201,14 +203,18 @@ describe("running rules", () => {
 });
 
 describe("confidence table", () => {
-    it("takes the lowest row that applies; confirmed only with no uncertainty beyond summaries", () => {
+    it("takes the lowest cap that applies, lowers one level per guard, and is possible only on incomplete analysis", () => {
         const c = (...k: UncertaintyKind[]) => confidence(k.map((kind) => ({ kind })));
         expect(c()).toEqual({ confidence: "high", status: "confirmed" });
-        expect(c("summary")).toEqual({ confidence: "medium", status: "confirmed" });
-        for (const k of ["conditional", "unknown-caller", "assumed-checkout", "guard"] as const)
-            expect(c(k)).toEqual({ confidence: "medium", status: "possible" });
-        for (const k of ["possible", "major-line", "truncated"] as const)
-            expect(c("summary", k)).toEqual({ confidence: "low", status: "possible" });
+        for (const k of ["conditional", "summary"] as const)
+            expect(c(k)).toEqual({ confidence: "high", status: "confirmed" });
+        for (const k of ["major-line", "unknown-caller", "assumed-checkout", "any-caller"] as const)
+            expect(c("summary", k)).toEqual({ confidence: "medium", status: "possible" });
+        for (const k of ["possible", "truncated"] as const)
+            expect(c("conditional", k)).toEqual({ confidence: "low", status: "possible" });
+        expect(c("guard")).toEqual({ confidence: "medium", status: "confirmed" });
+        expect(c("guard", "major-line")).toEqual({ confidence: "low", status: "possible" });
+        expect(c("guard", "guard", "guard")).toEqual({ confidence: "low", status: "confirmed" });
     });
 });
 

@@ -35,36 +35,44 @@ const RANK: Record<Certainty, number> = { definite: 0, conditional: 1, possible:
 const DEFAULTS = { maxDepth: 100, maxCallDepth: 8, maxStates: 2_000_000, maxFindings: 1_000 };
 
 /**
- * The confidence table, the only place confidence is decided. A finding's confidence is the lowest row any of its
- * uncertainties falls in; with none, `high`. Severity is never touched.
+ * The confidence table, the only place confidence and status are decided. Status is `confirmed` (a modelled violation
+ * on complete evidence) unless a row below says `possible` (it depends on incomplete or alternative analysis).
+ * Confidence is the lowest cap of the rows that apply (`high` with none); then each `guard` lowers it one level, never
+ * below `low`. Severity is never touched. Rows `conditional` and `summary` are recorded but cap nothing: a path guarded
+ * by an `if:` is still a modelled flow (the condition is reported), and an action summary of a pinned revision or tag
+ * is modelled evidence (provenance says `summary`).
  *
- * | Uncertainty        | Confidence | Why                                                                         |
- * | ------------------ | ---------- | --------------------------------------------------------------------------- |
- * | `possible`         | low        | the path (or graph fact) holds only on some interpretations                 |
- * | `major-line`       | low        | an action summary matched by major tag, or a member not at every tag        |
- * | `truncated`        | low        | a bound or refusal was hit on the path, or the rule's state budget ran out  |
- * | `conditional`      | medium     | the path holds only under a condition                                       |
- * | `summary`          | medium     | an edge rests on an action summary, not on analysed code                    |
- * | `unknown-caller`   | medium     | the path returns to a caller the traversal does not know                    |
- * | `assumed-checkout` | medium     | a repository file is assumed to be in the workspace as in the snapshot      |
- * | `guard`            | medium     | an interceptor found a guard or check without declaring it a barrier        |
- *
- * `status` is `confirmed` when every uncertainty is `summary` (modelled evidence), else `possible`.
+ * | Uncertainty        | Cap    | Status    | Why                                                                     |
+ * | ------------------ | ------ | --------- | ----------------------------------------------------------------------- |
+ * | `possible`         | low    | possible  | the path (or graph fact) holds only on some interpretations             |
+ * | `truncated`        | low    | possible  | a bound or refusal was hit on the path, or the rule's state budget ran out |
+ * | `major-line`       | medium | possible  | an action summary matched by major tag, or a member not at every tag    |
+ * | `unknown-caller`   | medium | possible  | the path returns to a caller the traversal does not know                |
+ * | `assumed-checkout` | medium | possible  | a repository file is assumed to be in the workspace as in the snapshot  |
+ * | `any-caller`       | medium | possible  | the location runs in a local action or reusable workflow; its triggers are those of every local caller |
+ * | `conditional`      | -      | confirmed | the path holds only under a condition (an `if:`)                        |
+ * | `summary`          | -      | confirmed | an edge rests on an action summary, not on analysed code                |
+ * | `guard`            | -1     | unchanged | an interceptor found a guard or check without declaring it a barrier    |
  */
-export const CONFIDENCE: Record<UncertaintyKind, Confidence> = {
-    possible: "low",
-    "major-line": "low",
-    truncated: "low",
-    conditional: "medium",
-    summary: "medium",
-    "unknown-caller": "medium",
-    "assumed-checkout": "medium",
-    guard: "medium",
+export const CONFIDENCE: Record<UncertaintyKind, { cap: Confidence | null; possible: boolean }> = {
+    possible: { cap: "low", possible: true },
+    truncated: { cap: "low", possible: true },
+    "major-line": { cap: "medium", possible: true },
+    "unknown-caller": { cap: "medium", possible: true },
+    "assumed-checkout": { cap: "medium", possible: true },
+    "any-caller": { cap: "medium", possible: true },
+    conditional: { cap: null, possible: false },
+    summary: { cap: null, possible: false },
+    guard: { cap: null, possible: false },
 };
-const LEVEL: Record<Confidence, number> = { high: 0, medium: 1, low: 2 };
+const LEVELS: Confidence[] = ["high", "medium", "low"];
 export function confidence(u: { kind: UncertaintyKind }[]): { confidence: Confidence; status: Status } {
-    const c = u.reduce<Confidence>((w, x) => (LEVEL[CONFIDENCE[x.kind]] > LEVEL[w] ? CONFIDENCE[x.kind] : w), "high");
-    return { confidence: c, status: u.every((x) => x.kind === "summary") ? "confirmed" : "possible" };
+    const capped = Math.max(0, ...u.map((x) => LEVELS.indexOf(CONFIDENCE[x.kind].cap ?? "high")));
+    const guards = u.filter((x) => x.kind === "guard").length;
+    return {
+        confidence: LEVELS[Math.min(2, capped + guards)],
+        status: u.some((x) => CONFIDENCE[x.kind].possible) ? "possible" : "confirmed",
+    };
 }
 
 /** A graph to run rules on: its database and, for flow rules, its flow graph (built from the database if absent). */
@@ -359,6 +367,11 @@ export async function runRules(
         const source = c.source === undefined ? undefined : loc(c.source);
         const sinkContext = c.path?.nodes.at(-1)?.context ?? [];
         const ctx = await contextOf(sinkContext[0] ?? c.sink.id);
+        if (ctx.entry === "any-caller")
+            uncertainty.push({
+                kind: "any-caller",
+                detail: `triggers of every local caller: ${ctx.triggers.join(", ")}`,
+            });
         const fg = flowGraph;
         const related: EsqFinding["related"] = [];
         if (source) related.push({ ...source, role: "source" });
