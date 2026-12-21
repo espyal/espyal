@@ -382,8 +382,8 @@ export async function runRules(
         const related: EsqFinding["related"] = [];
         if (source) related.push({ ...source, role: "source" });
         if (c.path) for (const n of c.path.nodes.slice(1, -1)) related.push({ ...loc(n.id), role: "step" });
-        if (c.sink.anchor && c.sink.anchor !== c.sink.id) related.push({ ...loc(c.sink.id), role: "step" });
         else for (const id of c.ids.slice(1)) related.push({ ...loc(id), role: "evidence" });
+        if (c.sink.anchor && c.sink.anchor !== c.sink.id) related.push({ ...loc(c.sink.id), role: "step" });
         for (const a of notes) related.push({ ...a.location, role: "annotation" });
         const models: EsqModel[] = [];
         if (c.path && fg)

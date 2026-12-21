@@ -80,6 +80,8 @@ describe("running rules", () => {
         const f = at("test/flow", 8);
         expect(f.location).toMatchObject({ type: "Interpolation", file: ".github/workflows/ci.yml", startCol: 20 });
         expect(f.source).toMatchObject({ type: "ContextProperty", name: "github.event.issue.title", file: null });
+        // each intermediate path node once, as a step; the source once (no duplicates)
+        expect(f.related.map((x) => x.role)).toEqual(["source", "step", "step"]);
         expect(f.evidence.path!.nodes.map((n) => n.type)).toEqual([
             "ContextProperty",
             "IndexAccess",
