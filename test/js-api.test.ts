@@ -122,7 +122,7 @@ describe.each([
                 "function put(name, value) {",
                 ...body,
                 "}",
-                'put("kind", "bug");',
+                'put("kind", process.env.KIND);',
                 'put("text", event.issue.body);',
                 "",
             ].join("\n"),
