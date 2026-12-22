@@ -332,5 +332,7 @@ describe("output", () => {
             /MEDIUM test\/flow \.github\/workflows\/ci\.yml:10:19 \[high confidence, confirmed\] suppressed: test barrier/
         );
         expect(t).toMatch(/in a definition .* on push, workflow_dispatch \(any-caller\)/);
+        expect(t).toContain("  ? guard: github.event.issue.title != ''\n");
+        expect(t).not.toContain("guard: guard:");
     });
 });

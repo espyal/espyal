@@ -192,7 +192,9 @@ export function formatText(r: EsqResult): string {
             lines.push(
                 `  in ${c.workflow ? (c.workflow.name ?? c.workflow.file) : "a definition"}${c.job ? ` / ${c.job.name}` : ""}${c.step ? ` / ${c.step.name ?? `step at line ${c.step.startLine}`}` : ""}${c.triggers.length ? ` on ${c.triggers.join(", ")}` : ""}${c.entry ? ` (${c.entry})` : ""}`
             );
-        for (const u of f.uncertainty) lines.push(`  ? ${u.kind}: ${u.detail}`);
+        // A guard's detail already starts with its kind (`guard: <annotation text>`).
+        for (const u of f.uncertainty)
+            lines.push(`  ? ${u.detail.startsWith(`${u.kind}: `) ? u.detail : `${u.kind}: ${u.detail}`}`);
     }
     for (const u of r.unknowns)
         lines.push(
