@@ -85,7 +85,16 @@ describe("fetch in JavaScript actions", () => {
     });
 });
 
-describe("runner-file records written by a helper function, per call site", () => {
+describe.each([
+    ["a static delimiter", ["  fs.appendFileSync(process.env.GITHUB_OUTPUT, `${name}<<END\\n${value}\\nEND\\n`);"]],
+    [
+        "a random delimiter repeated as a line",
+        [
+            '  const d = `ghadelimiter_${require("crypto").randomUUID()}`;',
+            "  fs.appendFileSync(process.env.GITHUB_OUTPUT, `${name}<<${d}\\n${value}\\n${d}\\n`);",
+        ],
+    ],
+])("runner-file records written by a helper function, per call site (%s)", (_, body) => {
     const sources = [
         {
             path: ".github/workflows/w.yml",
@@ -111,7 +120,7 @@ describe("runner-file records written by a helper function, per call site", () =
                 'const fs = require("fs");',
                 'const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));',
                 "function put(name, value) {",
-                "  fs.appendFileSync(process.env.GITHUB_OUTPUT, `${name}<<END\\n${value}\\nEND\\n`);",
+                ...body,
                 "}",
                 'put("kind", "bug");',
                 'put("text", event.issue.body);',
