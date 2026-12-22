@@ -132,3 +132,13 @@ describe("runner-file records written by a helper function, per call site", () =
         expect(reaches(event(), output("kind"))).toBe(false);
     });
 });
+
+describe("computed module specifiers", () => {
+    const t = js("const m = process.env.MOD;\nconst x = require(m);\nimport(m).then(() => 0);\nuse(x);\n");
+    it("flow into the unresolved module they select (require and import())", () => {
+        const env = t.h.one("EnvironmentEntry", { name: "MOD" }).id;
+        const mods = t.h.all("UnresolvedReference").filter((n) => t.g.props(n.id).kind === "module");
+        expect(mods).toHaveLength(2);
+        for (const u of mods) expect(t.kinds(t.path(env, u.id))?.at(-1)).toBe("selector/ARGUMENT");
+    });
+});

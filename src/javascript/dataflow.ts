@@ -814,6 +814,11 @@ class Pass {
     }
     /** `weak`: the import may not give the module's final exports (a require cycle, B19; an eval-shadowed require, I5):
      * its flows are possible and its fields not known. */
+    /** A computed specifier of require / import() selects the module loaded (its UnresolvedReference). */
+    private specifier(site: ImportSite | undefined, value: string | undefined) {
+        if (site && site.specifier === null && value)
+            this.flow(value, site.target, { kind: "selector", via: "ARGUMENT", channel: "specifier" });
+    }
     private importValue(site: ImportSite, name: string, to: string, weak = false): Shape {
         if (weak) return noFields(this.importValue1(site, name, to, "possible"));
         return this.importValue1(site, name, to);
@@ -1676,9 +1681,10 @@ class Pass {
             case "ClassExpression":
                 return this.classValue(n, s, c);
             case "ImportExpression": {
-                this.expr(k("source"), s, c);
+                const src = this.expr(k("source"), s, c);
                 this.expr(k("options"), s, c);
                 const site = m.imports.get(n.id);
+                this.specifier(site, src.id);
                 return { id: n.id, shape: site ? this.importValue(site, "*", n.id) : {} };
             }
             case "ParenthesizedExpression": {
@@ -1984,6 +1990,7 @@ class Pass {
                 props: { certainty: dyn ? "possible" : "definite", model: true },
             });
             const site = m.imports.get(n.id);
+            this.specifier(site, args[0]?.val.id);
             // B19: in a require cycle the importer may get the module's exports object before it is complete (even the
             // object a later `module.exports =` replaces): neither its fields nor the functions it becomes are known.
             const cycle = !!site && this.cyclic.has(site.ast.id);
