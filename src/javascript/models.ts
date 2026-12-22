@@ -37,7 +37,7 @@ export const WRAPPER_APIS: Record<string, { api: ApiRef; rule: string[] }> = {
     __original_require__: { api: { base: "wrapper", name: "__original_require__", path: [] }, rule: ["GS16"] },
     github: { api: { base: "wrapper", name: "octokit", path: [] }, rule: ["GS4"] },
     octokit: { api: { base: "wrapper", name: "octokit", path: [] }, rule: ["GS2", "GS4"] },
-    getOctokit: { api: { base: "wrapper", name: "getOctokit", path: [] }, rule: ["GS2"] },
+    getOctokit: { api: { base: "module", name: "@actions/github", path: ["getOctokit"] }, rule: ["GS2"] }, // makes a client as `github`
     context: { api: { base: "module", name: "@actions/github", path: ["context"] }, rule: ["GS6", "S2.2"] },
     core: { api: { base: "module", name: "@actions/core", path: [] }, rule: ["GS7", "S2.1"] },
     exec: { api: { base: "module", name: "@actions/exec", path: [] }, rule: ["GS7", "S2.3"] },

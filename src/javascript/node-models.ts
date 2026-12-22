@@ -40,7 +40,7 @@ import type { Graph } from "../graph.js";
 import { nodeId } from "../schema.js";
 import type { PathRef, Segment } from "../gha/runner/interface.js";
 import type { JsNode } from "./frontend.js";
-import { builtinModels, METHODS, type JsModel, type ModelApi, type ModelResult } from "./models.js";
+import { builtinModels, METHODS, WRAPPER_APIS, type JsModel, type ModelApi, type ModelResult } from "./models.js";
 import { FUNCTION_TYPES, isMember, memberKey, staticString, type JsModule } from "./semantics.js";
 import type { JsAnalysis } from "./dataflow.js";
 
@@ -624,7 +624,17 @@ export function nodeModels(g: Graph) {
         serverUrl: "GITHUB_SERVER_URL",
         graphqlUrl: "GITHUB_GRAPHQL_URL",
     };
+    // The GitHub API client (@actions/github getOctokit, @octokit/rest|core|action Octokit; github-script's getOctokit,
+    // GS2): its requests are github-script's `github` client (GS4: an unknown effect; results have no inflow), so the
+    // client is that wrapper API. The token and options end at the call's OpaqueCall.
+    const octokitClient = (api: ModelApi): ModelResult => {
+        api.opaque(
+            `${api.base.name}.${api.base.path.join(".")}: creates the GitHub API client (requests not modelled, GS4)`
+        );
+        return { shape: { ext: WRAPPER_APIS.octokit.api } };
+    };
     const github: JsModel = {
+        call: (api) => (api.base.path.join(".") === "getOctokit" ? octokitClient(api) : null),
         member: (api) => {
             const [head, k, ...rest] = api.base.path;
             if (head !== "context" || k === undefined || rest.length) return null;
@@ -654,6 +664,24 @@ export function nodeModels(g: Graph) {
     reg.modules.set("@actions/exec", childModel(["exec", "getExecOutput"], []));
     reg.modules.set("@actions/core", core);
     reg.modules.set("@actions/github", github);
+    const octokit: JsModel = { call: (api) => (api.base.path.join(".") === "Octokit" ? octokitClient(api) : null) };
+    set(reg.modules, octokit, "@octokit/rest", "@octokit/core", "@octokit/action");
+    // fetch (WHATWG Fetch, Node.js global since v18: https://nodejs.org/docs/latest-v24.x/api/globals.html#fetch): the
+    // request is an unknown effect (its arguments end at an OpaqueCall) and the Response has no inflow; its body
+    // readers json() / text() return the Response's content (https://fetch.spec.whatwg.org/#body-mixin).
+    const fetchModel: JsModel = {
+        call: (api) => {
+            const p = api.base.path.join(".");
+            if (p === "") {
+                api.opaque("fetch: a network request, an unknown effect; the response is not modelled");
+                return { shape: { ext: { ...api.base, path: ["response"] } } };
+            }
+            if (p !== "response.json" && p !== "response.text") return null;
+            api.transfer({ receiver: "transform" });
+            return {};
+        },
+    };
+    reg.globals.set("fetch", fetchModel);
     set(reg.modules, os, "os", "node:os");
     set(reg.modules, path, "path", "node:path");
 

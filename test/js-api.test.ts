@@ -1,0 +1,86 @@
+// Phase 9 T2b: GitHub API clients and fetch in JavaScript actions, and runner-file records written by a helper
+// function per call site. The API client made by getOctokit / new Octokit is github-script's `github` (its requests
+// are CALLS to the octokit ExternalReference of the endpoint, results without inflow); paginate links to the endpoint
+// it is given; fetch's Response reaches what json() / text() return. Inline sources, never executed.
+import { describe, expect, it } from "vitest";
+import { buildGraph } from "../src/generate.js";
+import { FlowGraph } from "../src/flow.js";
+import { helpers } from "./helpers.js";
+import { js } from "./js-tools.js";
+
+/** The ExternalReference names the CallExpression with source `code` calls. */
+const callees = (t: ReturnType<typeof js>, code: string) =>
+    t.g
+        .out(t.ast("CallExpression", code), "CALLS")
+        .map((e) => t.g.node(e.to))
+        .map((n) => `${n.type}(${n.name})`)
+        .sort();
+
+describe("GitHub API clients in JavaScript actions", () => {
+    const t = js(
+        [
+            'const github = require("@actions/github");',
+            'const { Octokit } = require("@octokit/rest");',
+            "async function main() {",
+            "  const octokit = github.getOctokit(process.env.INPUT_TOKEN);",
+            "  const pr = await octokit.rest.pulls.get({ pull_number: 1 });",
+            "  const files = await octokit.paginate(octokit.rest.pulls.listFiles, { pull_number: 1 });",
+            "  const client = new Octokit({ auth: 'x' });",
+            "  const issue = await client.rest.issues.get({ issue_number: 1 });",
+            "  use(pr.data.title, files, issue.data.body);",
+            "}",
+            "main();",
+            "",
+        ].join("\n")
+    );
+    it("makes getOctokit() and new Octokit() the octokit client, whose endpoint calls name the endpoint", () => {
+        expect(callees(t, "octokit.rest.pulls.get({ pull_number: 1 })")).toEqual([
+            "ExternalReference(octokit.rest.pulls.get)",
+        ]);
+        expect(callees(t, "client.rest.issues.get({ issue_number: 1 })")).toEqual([
+            "ExternalReference(octokit.rest.issues.get)",
+        ]);
+        // The token ends at the client factory's OpaqueCall (an explicit unknown effect).
+        expect(t.h.one("OpaqueCall", { name: "github.getOctokit" })).toBeTruthy();
+    });
+    it("links paginate(endpoint, …) to the endpoint it calls", () => {
+        expect(callees(t, "octokit.paginate(octokit.rest.pulls.listFiles, { pull_number: 1 })")).toEqual([
+            "ExternalReference(octokit.paginate)",
+            "ExternalReference(octokit.rest.pulls.listFiles)",
+        ]);
+    });
+    it("keeps the endpoint result an origin: no inflow from the request arguments", () => {
+        const call = t.ast("CallExpression", "octokit.rest.pulls.get({ pull_number: 1 })");
+        expect(t.g.edges.filter((e) => e.rel === "FLOWS_TO" && e.to === call)).toEqual([]);
+        expect(t.path(call, t.h.one("OpaqueCall", { name: "use" }).id)).not.toBeNull();
+    });
+});
+
+describe("fetch in JavaScript actions", () => {
+    const t = js(
+        [
+            "async function main() {",
+            "  const res = await fetch(`${process.env.GITHUB_API_URL}/repos/o/r/pulls/1/files`, { headers: {} });",
+            "  const list = await res.json();",
+            "  const body = await res.text();",
+            "  use(list[0].filename, body, res.status);",
+            "}",
+            "main();",
+            "",
+        ].join("\n")
+    );
+    const fetchCall = () =>
+        t.ast("CallExpression", "fetch(`${process.env.GITHUB_API_URL}/repos/o/r/pulls/1/files`, { headers: {} })");
+    it("carries the Response into what json() and text() return", () => {
+        const use = t.h.one("OpaqueCall", { name: "use" }).id;
+        expect(t.steps(t.path(fetchCall(), t.ast("MemberExpression", "list[0].filename")))).toContain(
+            "CallExpression(res.json())"
+        );
+        expect(t.path(fetchCall(), use)).not.toBeNull();
+        expect(t.path(fetchCall(), t.ast("CallExpression", "res.text()"))).not.toBeNull();
+    });
+    it("ends the request's arguments at an OpaqueCall, and the Response has no inflow", () => {
+        expect(t.h.one("OpaqueCall", { name: "fetch" })).toBeTruthy();
+        expect(t.g.edges.filter((e) => e.rel === "FLOWS_TO" && e.to === fetchCall())).toEqual([]);
+    });
+});

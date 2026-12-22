@@ -2017,6 +2017,13 @@ class Pass {
             const certainty = ext.dyn ? "possible" : "definite";
             this.edge("CALLS", n.id, target, { props: { certainty, model: res ? true : undefined } });
             if (!res) this.opaque(n, args, receiver, `${apiName(ext)}: ${unmodelled(ext)}`);
+            // octokit.paginate(endpoint, params) calls the endpoint method it is given (@octokit/plugin-paginate-rest).
+            const page = args[0]?.val.shape.ext;
+            if (ext.base === "wrapper" && ext.name === "octokit" && /^paginate(\.iterator)?$/.test(ext.path.join(".")))
+                if (page?.base === "wrapper" && page.name === "octokit" && page.path.length > 1)
+                    this.edge("CALLS", n.id, this.external("wrapper", "octokit", page.path.join(".")), {
+                        props: { certainty, callback: true },
+                    });
             return { id: n.id, shape: res?.shape ?? {} };
         }
         if (receiver && key !== null && Object.hasOwn(METHODS, key) && !receiver.shape.fields?.has(key)) {
