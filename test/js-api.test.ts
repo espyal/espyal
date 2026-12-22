@@ -84,3 +84,51 @@ describe("fetch in JavaScript actions", () => {
         expect(t.g.edges.filter((e) => e.rel === "FLOWS_TO" && e.to === fetchCall())).toEqual([]);
     });
 });
+
+describe("runner-file records written by a helper function, per call site", () => {
+    const sources = [
+        {
+            path: ".github/workflows/w.yml",
+            text: [
+                "on: issues",
+                "jobs:",
+                "  j:",
+                "    runs-on: ubuntu-latest",
+                "    steps:",
+                "      - id: a",
+                "        uses: ./.github/actions/a",
+                '      - run: echo "${{ steps.a.outputs.text }}" "${{ steps.a.outputs.kind }}"',
+                "",
+            ].join("\n"),
+        },
+        {
+            path: ".github/actions/a/action.yml",
+            text: "name: a\noutputs:\n  kind:\n    description: k\n  text:\n    description: t\nruns:\n  using: node20\n  main: index.js\n",
+        },
+        {
+            path: ".github/actions/a/index.js",
+            text: [
+                'const fs = require("fs");',
+                'const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));',
+                "function put(name, value) {",
+                "  fs.appendFileSync(process.env.GITHUB_OUTPUT, `${name}<<END\\n${value}\\nEND\\n`);",
+                "}",
+                'put("kind", "bug");',
+                'put("text", event.issue.body);',
+                "",
+            ].join("\n"),
+        },
+    ];
+    const r = buildGraph(sources, "x");
+    const g = r.graph;
+    const h = helpers(g, sources);
+    const f = FlowGraph.fromGraph(g);
+    // A step with an id: each named GITHUB_OUTPUT record is the step's CallOutput of that name (Q5).
+    const output = (name: string) => h.one("CallOutput", { name, file: ".github/workflows/w.yml" }).id;
+    const event = () => h.one("ContextProperty", { name: "github.event" }).id;
+    const reaches = (from: string, to: string) => f.trace({ from: [from], to: [to] }).paths.length > 0;
+    it("names each site's record with its literal argument, filled only from that site's value", () => {
+        expect(reaches(event(), output("text"))).toBe(true);
+        expect(reaches(event(), output("kind"))).toBe(false);
+    });
+});
