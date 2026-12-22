@@ -120,7 +120,7 @@ export class GraphDb {
     /** Run an openCypher query; returns the last statement's rows. */
     async query(cypher: string, params?: Record<string, unknown>): Promise<Record<string, unknown>[]> {
         const res = params
-            ? await this.conn.execute(await this.prepared(cypher), params as never)
+            ? await this.conn.execute(await this.conn.prepare(cypher), params as never)
             : await this.conn.query(cypher);
         const all = (Array.isArray(res) ? res : [res]) as lbug.QueryResult[];
         try {
@@ -133,19 +133,11 @@ export class GraphDb {
     /** Compile `cypher` without running it: the error message, or null when it compiles. */
     async check(cypher: string): Promise<string | null> {
         try {
-            const stmt = await this.prepared(cypher);
+            const stmt = await this.conn.prepare(cypher);
             return stmt.isSuccess() ? null : stmt.getErrorMessage();
         } catch (e) {
             return (e as Error).message;
         }
-    }
-
-    // Compiling dominates rule cost (checked once, then run per sink and per interceptor), so compile each text once.
-    private statements = new Map<string, Promise<lbug.PreparedStatement>>();
-    private prepared(cypher: string): Promise<lbug.PreparedStatement> {
-        let s = this.statements.get(cypher);
-        if (!s) this.statements.set(cypher, (s = this.conn.prepare(cypher)));
-        return s;
     }
 
     async close() {
