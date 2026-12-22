@@ -67,6 +67,22 @@ describe("running rules", () => {
         expect(f.evidence.path!.nodes.at(-1)!.type).toBe("Interpolation");
     });
 
+    it("graph rules: evidence ids are sorted and distinct, whatever order the query returns them in", async () => {
+        const graph = rules.find((r) => r.id === "test/trigger")!;
+        const listed = (order: string) =>
+            ({
+                ...graph,
+                match: {
+                    cypher: `MATCH (w:Node {type: 'Workflow'})-[:HAS_TRIGGER]->(t:Node {type: 'Trigger'}) WITH w, collect(t.id) AS ts RETURN w.id AS id, ${order} AS evidence`,
+                },
+            }) as EsqRule;
+        const ev = async (order: string) =>
+            (await runRules(target, [listed(order)])).findings.map((f) => f.evidence.nodes!.map((n) => n.id));
+        const sorted = await ev("list_sort(ts)");
+        expect(sorted.some((e) => e.length > 1)).toBe(true);
+        expect(await ev("list_reverse(list_sort(ts)) + ts")).toEqual(sorted);
+    });
+
     it("graph rules: every row a finding, with evidence nodes, `uses` binding and the workflow's context", () => {
         const fs = of("test/trigger");
         expect(fs.map((f) => f.location.name)).toEqual(["issues", "issue_comment"]);

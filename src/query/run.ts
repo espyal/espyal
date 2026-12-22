@@ -178,7 +178,8 @@ export async function runRules(
                         throw new Error(`certainty column: '${String(r.certainty)}' is not ${CERTAINTIES.join(" | ")}`);
                     row.certainty = r.certainty as Certainty;
                 }
-                if (r.evidence != null) row.evidence = (r.evidence as unknown[]).map(String);
+                // Sorted and distinct: collect() has no order, so the database's plan would otherwise decide the output.
+                if (r.evidence != null) row.evidence = [...new Set((r.evidence as unknown[]).map(String))].sort();
                 if (r.anchor != null) row.anchor = String(r.anchor);
                 rows.set(r.id, row);
             }
