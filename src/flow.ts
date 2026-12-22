@@ -53,6 +53,7 @@ export type TraceOptions = {
     maxCertainty?: FlowPath["certainty"]; // edges weaker than this are not followed
     summaries?: boolean; // false: edges an action summary contributed (`source: "summary"`) are not followed
     maxStates?: number; // stop the search when this many states are visited (reported in `incomplete`)
+    witnesses?: boolean; // keep every predecessor of each state: the result lists other paths (`witnesses`)
 };
 export type TraceResult = {
     direction: "forward" | "backward";
@@ -63,9 +64,13 @@ export type TraceResult = {
     states: number; // (node, context) pairs visited
     incomplete: { node: string; context: string[]; reason: string }[]; // bounds hit and recursion refused
     truncated: boolean; // more paths than maxPaths
+    /** With `witnesses`: up to `max` paths to `node` with distinct node sequences, fewest hops first (the first is
+     * the one `paths` has); `complete` unless a bound cut the list. Loop-free over states. */
+    witnesses?: (node: string, max: number) => { paths: FlowPath[]; complete: boolean };
 };
 
 const RANK = { definite: 0, conditional: 1, possible: 2 } as const;
+const WITNESS_POPS = 20_000; // partial paths a witness search may examine
 
 export class FlowGraph {
     readonly nodes = new Map<string, FlowNode>();
@@ -192,6 +197,8 @@ export class FlowGraph {
 
         type State = { node: string; stack: string[]; depth: number; prev: string | null; edge: PathEdge | null };
         const seen = new Map<string, State>();
+        const parents = o.witnesses ? new Map<string, [string, PathEdge][]>() : null; // state key -> (prev, edge)
+        const link = (k: string, prev: string, edge: () => PathEdge) => parents && push(parents, k, [prev, edge()]);
         const keyOf = (n: string, s: string[]) => `${n}|${s.join(",")}`;
         const queue: string[] = [];
         for (const s of [...starts].sort()) {
@@ -271,16 +278,24 @@ export class FlowGraph {
                 }
                 const next = forward ? e.to : e.from;
                 const nk = keyOf(next, stack);
-                if (seen.has(nk)) continue;
+                const pathEdge = () => {
+                    const edge: PathEdge = { from: e.from, to: e.to, key: e.key, ...e.props };
+                    if (unknownCaller) edge.unknownCaller = true;
+                    // Into or out of a repository script: assumed to be in the runner's workspace as in the snapshot.
+                    if (call && this.targets(site).some((t) => t.type === "File")) edge.workspace = "assumed-checkout";
+                    return edge;
+                };
+                if (seen.has(nk)) {
+                    link(nk, k, pathEdge);
+                    continue;
+                }
                 if (seen.size >= maxStates) {
                     stop(`state budget ${maxStates} reached`);
                     exhausted = true;
                     break;
                 }
-                const edge: PathEdge = { from: e.from, to: e.to, key: e.key, ...e.props };
-                if (unknownCaller) edge.unknownCaller = true;
-                // Into or out of a repository script: assumed to be in the runner's workspace as in the snapshot.
-                if (call && this.targets(site).some((t) => t.type === "File")) edge.workspace = "assumed-checkout";
+                const edge = pathEdge();
+                link(nk, k, () => edge);
                 seen.set(nk, { node: next, stack, depth: st.depth + 1, prev: k, edge });
                 queue.push(nk);
             }
@@ -301,32 +316,38 @@ export class FlowGraph {
             if ((!moves || origin) && !targets && !ends.has(st.node)) ends.set(st.node, k);
         }
 
-        const paths: FlowPath[] = [];
-        for (const [node, k] of ends) {
-            const nodes: PathNode[] = [];
-            const edges: PathEdge[] = [];
-            for (let s: State | undefined = seen.get(k); s; s = s.prev ? seen.get(s.prev) : undefined) {
-                nodes.push(this.pathNode(s.node, s.stack));
-                if (s.edge) edges.push(s.edge);
-            }
-            if (forward) {
+        // A path from states and the edges between them, in search order (the start first).
+        const build = (keys: string[], edges: PathEdge[]): FlowPath => {
+            const nodes = keys.map((x) => this.pathNode(seen.get(x)!.node, seen.get(x)!.stack));
+            const last = keys.at(-1)!;
+            if (!forward) {
                 nodes.reverse();
-                edges.reverse();
+                edges = [...edges].reverse();
             }
             const certainty = edges.reduce<FlowPath["certainty"]>((w, e) => {
                 const c = (e.certainty as FlowPath["certainty"]) ?? "definite";
                 return RANK[c] > RANK[w] ? c : w;
             }, "definite");
-            paths.push({
+            return {
                 nodes,
                 edges,
                 hops: edges.length,
                 certainty,
                 contextDependent: edges.some((e) => e.call !== undefined),
-                end: bounded.has(k)
-                    ? { kind: "bound", detail: bounded.get(k)! }
-                    : this.boundary(node, forward ? "forward" : "backward"),
-            });
+                end: bounded.has(last)
+                    ? { kind: "bound", detail: bounded.get(last)! }
+                    : this.boundary(seen.get(last)!.node, forward ? "forward" : "backward"),
+            };
+        };
+        const paths: FlowPath[] = [];
+        for (const k of ends.values()) {
+            const keys: string[] = [];
+            const edges: PathEdge[] = [];
+            for (let x: string | null = k; x !== null; x = seen.get(x)!.prev) {
+                keys.push(x);
+                if (seen.get(x)!.edge) edges.push(seen.get(x)!.edge!);
+            }
+            paths.push(build(keys.reverse(), edges.reverse()));
         }
         paths.sort(
             (a, b) => a.hops - b.hops || cmp(a.nodes.at(-1)!.id + a.nodes[0].id, b.nodes.at(-1)!.id + b.nodes[0].id)
@@ -340,7 +361,56 @@ export class FlowGraph {
             states: seen.size,
             incomplete,
             truncated: paths.length > maxPaths,
+            ...(parents && {
+                witnesses: (node: string, max: number) => this.witnesses(seen, parents, build, node, max),
+            }),
         };
+    }
+
+    /** Loop-free paths back from the states of `node` to the start, best first: the hops so far plus a state's BFS
+     * depth (its exact distance from the start) never decreases along a search, so complete paths come out fewest
+     * hops first. */
+    private witnesses(
+        seen: Map<string, { node: string; depth: number; prev: string | null }>,
+        parents: Map<string, [string, PathEdge][]>,
+        build: (keys: string[], edges: PathEdge[]) => FlowPath,
+        node: string,
+        max: number
+    ): { paths: FlowPath[]; complete: boolean } {
+        type Link = { k: string; via: PathEdge | null; next: Link | null; hops: number }; // `next`: toward the end
+        const open: Link[][] = []; // by hops + depth
+        const add = (l: Link) => (open[l.hops + seen.get(l.k)!.depth] ??= []).push(l);
+        for (const [k, s] of seen) if (s.node === node && s.prev !== null) add({ k, via: null, next: null, hops: 0 });
+        const paths: FlowPath[] = [];
+        const distinct = new Set<string>();
+        let pops = 0;
+        for (let f = 0; f < open.length; f++)
+            for (let i = 0; i < (open[f]?.length ?? 0); i++) {
+                if (paths.length >= max || ++pops > WITNESS_POPS) return { paths, complete: false };
+                const l = open[f][i];
+                if (seen.get(l.k)!.prev === null) {
+                    const keys: string[] = [];
+                    const edges: PathEdge[] = [];
+                    for (let x: Link | null = l; x; x = x.next) {
+                        keys.push(x.k);
+                        if (x.via) edges.push(x.via);
+                    }
+                    const p = build(keys, edges);
+                    // The same nodes in other invocation contexts: the same witness to a query over node ids.
+                    const sig = p.nodes.map((n) => n.id).join(" ");
+                    if (!distinct.has(sig)) {
+                        distinct.add(sig);
+                        paths.push(p);
+                    }
+                    continue;
+                }
+                for (const [k, via] of parents.get(l.k) ?? []) {
+                    let loop = false;
+                    for (let x: Link | null = l; x && !loop; x = x.next) loop = x.k === k;
+                    if (!loop) add({ k, via, next: l, hops: l.hops + 1 });
+                }
+            }
+        return { paths, complete: true };
     }
 
     /** A JavaScript value with an origin of its own even when values flow in: a FileRead whose inflows only select

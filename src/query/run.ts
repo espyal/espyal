@@ -2,7 +2,7 @@
 // from the graph and returned (never written to the database). One database serves any number of rule sets.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { FlowGraph, type FlowPath, type PathEdge } from "../flow.js";
+import { FlowGraph, type FlowPath, type PathEdge, type TraceResult } from "../flow.js";
 import { generate } from "../generate.js";
 import { META, NODE } from "../schema.js";
 import { GraphDb } from "../store.js";
@@ -33,6 +33,7 @@ const VERSION = (
 ).version;
 const RANK: Record<Certainty, number> = { definite: 0, conditional: 1, possible: 2 };
 const DEFAULTS = { maxDepth: 100, maxCallDepth: 8, maxStates: 2_000_000, maxFindings: 1_000 };
+const MAX_WITNESSES = 16; // paths tried per (source, sink) when an exclusion that reads `$path` drops the first
 
 /**
  * The confidence table, the only place confidence and status are decided. Status is `confirmed` (a modelled violation
@@ -329,11 +330,20 @@ export async function runRules(
         uncertainty: EsqFinding["uncertainty"];
         suppression?: EsqFinding["suppression"];
     };
-    /** Exclusions, interceptors, then the finding (deduplicated). False when the rule's finding bound is reached. */
+    /** The exclusion that drops a candidate, if any: `final` when it does not read `$path` (it holds whatever the
+     * witness), `path` when it does (another witness path may pass it). With `pathOnly`, only the latter run. */
+    const excluded = async (c: Candidate, pathOnly = false): Promise<"final" | "path" | null> => {
+        const params: Q = { sink: c.sink.id, source: c.source, path: c.ids };
+        const xs = c.rule.exclusions ?? [];
+        const reads = (q: string) => cypherParams(q).includes("path");
+        if (!pathOnly) for (const q of xs) if (!reads(q) && (await run(q, params)).length) return "final";
+        for (const q of xs) if (reads(q) && (await run(q, params)).length) return "path";
+        return null;
+    };
+    /** Interceptors, then the finding (deduplicated). False when the rule's finding bound is reached. */
     const emit = async (c: Candidate, count: { n: number }): Promise<boolean> => {
         const r = c.rule;
         const params: Q = { sink: c.sink.id, source: c.source, path: c.ids };
-        for (const q of r.exclusions ?? []) if ((await run(q, params)).length) return true;
         const rows: Q[] = [];
         for (const q of r.interceptors ?? []) rows.push(...(await run(q, params)));
         const max = r.bounds?.maxFindings ?? DEFAULTS.maxFindings;
@@ -463,8 +473,9 @@ export async function runRules(
             const uncertainty: EsqFinding["uncertainty"] = [];
             if (row.certainty && row.certainty !== "definite")
                 uncertainty.push({ kind: row.certainty, detail: `the rule's query reports ${row.certainty}` });
-            if (!(await emit({ rule: r, sink: row, ids: [row.id, ...(row.evidence ?? [])], uncertainty }, count)))
-                return;
+            const c: Candidate = { rule: r, sink: row, ids: [row.id, ...(row.evidence ?? [])], uncertainty };
+            if (await excluded(c)) continue;
+            if (!(await emit(c, count))) return;
         }
     };
 
@@ -481,7 +492,10 @@ export async function runRules(
         let states = 0;
         const count = { n: 0 };
         const to = [...sinks.keys()];
-        const trace = (from: string, extra: { to?: string[]; avoid?: string[]; maxCertainty: Certainty }) => {
+        const trace = (
+            from: string,
+            extra: { to?: string[]; avoid?: string[]; maxCertainty: Certainty; witnesses?: boolean }
+        ) => {
             const res = fg.trace({
                 from: [from],
                 maxDepth: b.maxDepth,
@@ -565,7 +579,7 @@ export async function runRules(
             }
             const exhausted = states >= b.maxStates;
             for (const [node, reason] of incomplete) await truncated(r.id, node, reason, s);
-            for (const [sink, p] of [...best, ...barred].sort((x, y) => cmp(x[0], y[0]))) {
+            const candidate = async (sink: string, p: FlowPath): Promise<Candidate> => {
                 const u = pathUncertainty(p, incomplete, exhausted);
                 for (const m of new Set(p.edges.map((e) => e.model as string | undefined)))
                     if (m && (await isMajorLine(m)))
@@ -575,19 +589,55 @@ export async function runRules(
                             node: m,
                         });
                 const bar = barred.has(sink) ? p.nodes.find((n) => barriers.has(n.id)) : undefined;
-                const ok = await emit(
-                    {
-                        rule: r,
-                        sink: sinks.get(sink)!,
-                        source: s,
-                        path: p,
-                        ids: p.nodes.map((n) => n.id),
-                        uncertainty: u,
-                        ...(bar && { suppression: { by: "barrier" as const, reason: barriers.get(bar.id)! } }),
-                    },
-                    count
-                );
-                if (!ok) return;
+                return {
+                    rule: r,
+                    sink: sinks.get(sink)!,
+                    source: s,
+                    path: p,
+                    ids: p.nodes.map((n) => n.id),
+                    uncertainty: u,
+                    ...(bar && { suppression: { by: "barrier" as const, reason: barriers.get(bar.id)! } }),
+                };
+            };
+            // Other paths from this source (searched once, when first needed), avoiding the barriers unless the sink
+            // is reached only through one.
+            const others = new Map<boolean, { list: NonNullable<TraceResult["witnesses"]>; cut: boolean }>();
+            const witnesses = (sink: string) => {
+                const through = barred.has(sink);
+                if (!others.has(through)) {
+                    const res = trace(s, { to, ...(!through && { avoid }), maxCertainty: accept, witnesses: true });
+                    const cut = res.incomplete.some((x) => x.reason.startsWith("state budget"));
+                    others.set(through, { list: res.witnesses!, cut });
+                }
+                const o = others.get(through)!;
+                const w = o.list(sink, MAX_WITNESSES);
+                return { paths: w.paths, complete: w.complete && !o.cut };
+            };
+            for (const [sink, p] of [...best, ...barred].sort((x, y) => cmp(x[0], y[0]))) {
+                let c: Candidate | undefined = await candidate(sink, p);
+                const why = await excluded(c);
+                if (why === "path") {
+                    // Judged on one witness path: the finding stays if another path passes every exclusion.
+                    const first = c.ids.join(" ");
+                    const { paths, complete } = witnesses(sink);
+                    c = undefined;
+                    for (const q of paths) {
+                        if (q.nodes.map((n) => n.id).join(" ") === first) continue;
+                        const alt = await candidate(sink, q);
+                        if (!(await excluded(alt, true))) {
+                            c = alt;
+                            break;
+                        }
+                    }
+                    if (!c && !complete)
+                        await truncated(
+                            r.id,
+                            sink,
+                            `witness bound ${MAX_WITNESSES} reached: an exclusion holds on every path tried`,
+                            s
+                        );
+                } else if (why) c = undefined;
+                if (c && !(await emit(c, count))) return;
             }
         }
     };

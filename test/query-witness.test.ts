@@ -1,4 +1,6 @@
-// Which sinks a flow reaches: a flow continues through a sink. Synthetic rules over test/fixtures/query-repos/witness.
+// Which sinks a flow reaches and which witness path an exclusion judges: a flow continues through a sink, and an
+// exclusion that reads `$path` drops a finding only when it holds on every witness path. Synthetic rules over
+// test/fixtures/query-repos/witness.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { EsqFinding, EsqFlowRule } from "../src/query/api.js";
 import { openRepository, runRules, type QueryTarget } from "../src/query/run.js";
@@ -27,8 +29,11 @@ const rule = (id: string, extra: Partial<EsqFlowRule> = {}): EsqFlowRule => ({
     },
     ...extra,
 });
+const onPath = (names: string[]) =>
+    `MATCH (p:Node) WHERE p.id IN $path AND p.name IN [${names.map((n) => `'${n}'`).join(", ")}] RETURN p.id AS id`;
 const ofCommand = (name: string) =>
     `MATCH (w:Node {id: $sink})<-[:SON]-(:Node)<-[:DERIVED_FROM]-(c:Node {type: 'ShellCommand'}) WHERE c.name = '${name}' RETURN c.id AS id`;
+const pathNames = (f: EsqFinding) => f.evidence.path!.nodes.map((n) => n.name);
 
 let target: QueryTarget & { db: GraphDb };
 beforeAll(async () => {
@@ -48,5 +53,65 @@ describe("sinks along one flow", () => {
         const res = await run(rule("t/not-show", { exclusions: [ofCommand("show")] }));
         expect(lines(res.findings)).toEqual([11, 21]);
         expect(res.findings[0].evidence.path!.nodes.map((n) => n.startLine)).toContain(12);
+    });
+});
+
+describe("exclusions judged on every witness path", () => {
+    it("the shortest path is excluded, a longer one is not: the finding stays, with the longer path", async () => {
+        const all = (await run(rule("t/all"))).findings.find((f) => f.location.startLine === 21)!;
+        expect(pathNames(all)).toContain("near");
+        const res = await run(rule("t/not-near", { exclusions: [onPath(["near"])] }));
+        const f = res.findings.find((x) => x.location.startLine === 21)!;
+        expect(pathNames(f)).toContain("farther");
+        expect(pathNames(f)).not.toContain("near");
+        expect(f.related.filter((r) => r.role === "step").map((r) => r.name)).toContain("farther");
+    });
+
+    it("an exclusion that holds on every path drops the finding", async () => {
+        const res = await run(rule("t/neither", { exclusions: [onPath(["near", "farther"])] }));
+        expect(lines(res.findings)).toEqual([11, 12]);
+        expect(res.unknowns).toEqual([]);
+    });
+
+    it("an exclusion without $path is not retried on other paths", async () => {
+        const res = await run(rule("t/not-printf", { exclusions: [ofCommand("printf"), onPath(["near"])] }));
+        expect(lines(res.findings)).toEqual([12]);
+    });
+
+    it("a barrier still cuts every path: the excluded witness is not replaced by a barred one", async () => {
+        const res = await run(
+            rule("t/barred", {
+                exclusions: [onPath(["near"])],
+                barriers: [
+                    {
+                        cypher: "MATCH (n:Node {type: 'Assign'}) WHERE n.name = 'farther' RETURN n.id AS id",
+                        reason: "test barrier",
+                    },
+                ],
+            })
+        );
+        expect(lines(res.findings)).toEqual([11, 12]);
+    });
+});
+
+describe("witness enumeration", () => {
+    it("lists distinct paths to a node, shortest first, and says when the bound cut it", async () => {
+        const fg = target.flow!;
+        const [src] = [...fg.nodes.values()].filter(
+            (n) => n.type === "ContextProperty" && n.name === "github.event.issue.title"
+        );
+        // `$pick`, the last word of line 21.
+        const sink = [...fg.nodes.values()]
+            .filter((n) => n.type === "Word" && n.line === 21)
+            .sort((a, b) => b.col! - a.col!)[0];
+        const res = fg.trace({ from: [src.id], to: [sink.id], witnesses: true });
+        const all = res.witnesses!(sink.id, 10);
+        expect(all.complete).toBe(true);
+        expect(all.paths.length).toBe(2);
+        expect(all.paths[0].nodes.map((n) => n.id)).toEqual(res.paths[0].nodes.map((n) => n.id));
+        expect(all.paths[0].hops).toBeLessThanOrEqual(all.paths[1].hops);
+        expect(all.paths[1].nodes.map((n) => n.name)).toContain("farther");
+        const one = res.witnesses!(sink.id, 1);
+        expect(one).toMatchObject({ complete: false, paths: [all.paths[0]] });
     });
 });
