@@ -254,8 +254,10 @@ export interface EsqRuleBase {
      * when its `kind` is `guard` (a condition or check the value must pass; other kinds, such as quoting, explain).
      */
     interceptors?: string[];
-    /** Queries run once per finding, with the same parameters as `interceptors`: any row drops the finding. Must
-     * `RETURN id`. */
+    /** Queries run once per finding, with the same parameters as `interceptors`, that drop it when they return a
+     * row. A query that does not read `$path` drops the finding on any row; one that reads `$path` drops it only when
+     * it returns a row on every witness path from the source to the sink (up to a bound; past it the finding is
+     * dropped with a `truncated` unknown). Must `RETURN id`. */
     exclusions?: string[];
     /** Work bounds. */
     bounds?: EsqBounds;
