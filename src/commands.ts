@@ -344,7 +344,7 @@ export async function exportGraph(db: GraphDb): Promise<Exported> {
         );
         edges.push(...rows.map((r) => ({ rel, ...r })));
     }
-    const k = (e: Record<string, unknown>) => JSON.stringify([e.rel, e.from, e.to, e.key, e.idx]);
+    const k = (e: Record<string, unknown>) => JSON.stringify([e.rel, e.from, e.to, e.key, e.idx, e.props]);
     edges.sort((a, b) => (k(a) < k(b) ? -1 : k(a) > k(b) ? 1 : 0));
     return { nodes: nodes.map((n) => ({ ...n, props: n.props ? JSON.parse(n.props as string) : null })), edges };
 }

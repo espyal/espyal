@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { exportGraph, inspect, stats, toDot } from "../src/commands.js";
 import { buildGraph } from "../src/generate.js";
+import { Graph } from "../src/graph.js";
 import { RELATIONS } from "../src/schema.js";
 import { GraphDb } from "../src/store.js";
 import { FIXTURES, repo } from "./helpers.js";
@@ -137,6 +138,22 @@ describe("database", () => {
         expect(await inspect(db, "nope")).toBeNull();
         const top = (await inspect(db)) as { files: unknown[] };
         expect(top.files).toHaveLength(7);
+    });
+
+    it("exports parallel edges that differ only in props in one order, whatever order they were inserted in", async () => {
+        const exported = async (order: number[]) => {
+            const t = new Graph();
+            for (const id of ["a", "b"])
+                t.addNode({ id, layer: "semantic", language: null, type: "Variable", file: null });
+            for (const i of order) t.addEdge("FLOWS_TO", "a", "b", { props: { kind: "value", via: `v${i}` } });
+            const tdb = await GraphDb.memory(t, [], {});
+            try {
+                return JSON.stringify(await exportGraph(tdb));
+            } finally {
+                tdb.close();
+            }
+        };
+        expect(await exported([2, 1])).toBe(await exported([1, 2]));
     });
 
     it("exports DOT", async () => {
