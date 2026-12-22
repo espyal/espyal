@@ -695,7 +695,8 @@ function pathUncertainty(p: FlowPath, incomplete: Map<string, string>, exhausted
             detail: "a repository file is assumed checked out as in the snapshot",
             node: ws.to,
         });
-    for (const n of p.nodes)
+    // Not the end: a bound hit going on from the sink is beyond this path.
+    for (const n of p.nodes.slice(0, -1))
         if (incomplete.has(n.id)) {
             u.push({ kind: "truncated", detail: incomplete.get(n.id)!, node: n.id });
             break;

@@ -1,0 +1,21 @@
+name: relay
+on: issues
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    steps:
+      - name: through
+        env:
+          T: ${{ github.event.issue.title }}
+        run: |
+          show() { printf '%s\n' $1; }
+          show "$T"
+      - name: branches
+        env:
+          T: ${{ github.event.issue.title }}
+        run: |
+          near="$T"
+          far="$T"
+          farther="$far"
+          if [ -n "$near" ]; then pick="$near"; else pick="$farther"; fi
+          printf '%s\n' $pick

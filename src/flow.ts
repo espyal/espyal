@@ -211,10 +211,8 @@ export class FlowGraph {
         for (let qi = 0; qi < queue.length && !exhausted; qi++) {
             const k = queue[qi];
             const st = seen.get(k)!;
-            if (targets?.has(st.node) && st.prev !== null) {
-                if (!ends.has(st.node)) ends.set(st.node, k);
-                continue;
-            }
+            // A target is reached, and the value goes on: a target further along the same flow is reached too.
+            if (targets?.has(st.node) && st.prev !== null && !ends.has(st.node)) ends.set(st.node, k);
             const edges = (forward ? this.out : this.in).get(st.node) ?? [];
             let moves = 0;
             const stop = (reason: string) => {
