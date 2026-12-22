@@ -368,7 +368,8 @@ export async function runRules(
         const barrier = notes.find((a) => a.barrier);
         const suppression = c.suppression ?? (barrier && { by: "interceptor" as const, reason: barrier.barrier! });
         for (const a of notes)
-            if (!a.barrier) uncertainty.push({ kind: "guard", detail: `${a.kind}: ${a.text}`, node: a.location.node });
+            if (!a.barrier && a.kind === "guard")
+                uncertainty.push({ kind: "guard", detail: `${a.kind}: ${a.text}`, node: a.location.node });
         const location = loc(c.sink.anchor ?? c.sink.id);
         const source = c.source === undefined ? undefined : loc(c.source);
         const sinkContext = c.path?.nodes.at(-1)?.context ?? [];

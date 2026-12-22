@@ -114,6 +114,17 @@ describe("running rules", () => {
         expect(f).toMatchObject({ confidence: "medium", status: "confirmed" });
     });
 
+    it("interceptors: rows of kinds other than guard annotate without lowering confidence", async () => {
+        const info = {
+            ...rules.find((r) => r.id === "test/definite")!,
+            id: "test/info",
+            interceptors: ["MATCH (n:Node {id: $sink}) RETURN n.id AS id, 'quoting' AS kind, 'explained' AS text"],
+        } as EsqRule;
+        const f = (await runRules(target, [info])).findings.find((x) => x.location.startLine === 8)!;
+        expect(f.annotations.map((a) => a.kind)).toEqual(["quoting"]);
+        expect(f).toMatchObject({ uncertainty: [], confidence: "high", status: "confirmed" });
+    });
+
     it("exclusions drop findings", () => {
         expect(lines(of("test/excluded"))).toEqual([8]);
     });

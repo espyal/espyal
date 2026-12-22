@@ -250,7 +250,8 @@ export interface EsqRuleBase {
      * Annotation queries run once per finding (TaintWire's `interceptors`), with the parameters `ANNOTATION_PARAMS`
      * lists. Each must `RETURN id, kind, text` and may `RETURN barrier`. A row with a non-null `barrier` (why the
      * value is fully restricted at this sink) keeps the finding but marks it suppressed with that reason, as js-recon
-     * does; a row without one (a guard, a check) is reported with the finding and lowers its confidence.
+     * does; a row without one is reported with the finding as an annotation, and lowers its confidence one level only
+     * when its `kind` is `guard` (a condition or check the value must pass; other kinds, such as quoting, explain).
      */
     interceptors?: string[];
     /** Queries run once per finding, with the same parameters as `interceptors`: any row drops the finding. Must
