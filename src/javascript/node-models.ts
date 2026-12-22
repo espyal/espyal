@@ -705,12 +705,12 @@ export function nodeModels(g: Graph) {
         }
         return { conditional, fn: false };
     };
-    /** The file operations of each module (by file), from the last analysis pass. */
     /** The written text of an operation in a function whose content splices the function's own parameters (a helper
      * `setOutput(name, value)` appending `${name}<<…` to GITHUB_OUTPUT): one content per call site of the function in
-     * its module, each parameter replaced by that site's argument (its static text, else its value). Null when no
-     * segment is an unreassigned plain parameter or the function has no such site. shortcut: call sites in other
-     * modules (an exported helper) keep the parameter; upgrade when a measured case needs them. */
+     * its module, each parameter replaced by that site's argument (its static text, else its value); `complete` when
+     * those are all the analysed calls of the function. Null when no segment is an unreassigned plain parameter or no
+     * site qualifies. shortcut: a call from another module (an exported helper) or with a spread argument keeps the
+     * parametric text (records of unknown name); upgrade when a measured case needs them. */
     const perSite = (g: Graph, m: JsModule, ast: JsNode, content: Segment[]) => {
         let fnAst: JsNode | null = ast.parent;
         while (fnAst && !FUNCTION_TYPES.has(fnAst.type)) fnAst = fnAst.parent;
@@ -724,13 +724,14 @@ export function nodeModels(g: Graph) {
         const params = content.map((x) => ("value" in x ? param(x.value) : null));
         if (!params.some((p) => p)) return null;
         const out: { content: Segment[]; at: number }[] = [];
+        const callers = new Set(g.edges.filter((e) => e.rel === "CALLS" && e.to === fn.id).map((e) => e.from));
         for (const n of m.result.nodes) {
-            if (!["CallExpression", "OptionalCallExpression"].includes(n.type)) continue;
-            if (!g.out(n.id, "CALLS").some((e) => e.to === fn.id)) continue;
+            if (!["CallExpression", "OptionalCallExpression"].includes(n.type) || !callers.has(n.id)) continue;
             const args = m.kids(n, "arguments");
             const at = (i: number) =>
                 args.slice(0, i + 1).some((a) => !a || a.type === "SpreadElement") ? null : args[i];
             if (params.some((p) => p && !at(p.idx))) continue;
+            callers.delete(n.id);
             out.push({
                 at: n.start,
                 content: content.map((x, i) => {
@@ -741,8 +742,9 @@ export function nodeModels(g: Graph) {
                 }),
             });
         }
-        return out.length ? out : null;
+        return out.length ? { sites: out, complete: !callers.size } : null;
     };
+    /** The file operations of each module (by file), from the last analysis pass. */
     const operations = (g: Graph): Map<string, JsFileOperation[]> => {
         const out = new Map<string, (JsFileOperation & { key: number[] })[]>();
         for (const [node, o] of ops) {
@@ -760,9 +762,9 @@ export function nodeModels(g: Graph) {
                 o.fixed?.path ?? (o.path ? toPath(o.m, desc(o.m, o.path), moved) : unknown("no path argument"));
             const base = { node, kind: o.kind, path, conditional: up.conditional, order: 0 };
             const sites = up.fn && content ? perSite(g, o.m, o.ast, content) : null;
-            if (sites)
-                for (const x of sites) list.push({ ...base, content: x.content, key: [LAST, o.ast.start, x.at] });
-            else list.push({ ...base, content, key: [up.fn ? LAST : o.ast.start, o.ast.start] });
+            for (const x of sites?.sites ?? [])
+                list.push({ ...base, content: x.content, key: [LAST, o.ast.start, x.at] });
+            if (!sites?.complete) list.push({ ...base, content, key: [up.fn ? LAST : o.ast.start, o.ast.start] });
             out.set(o.m.file, list);
         }
         return new Map(

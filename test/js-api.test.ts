@@ -133,6 +133,28 @@ describe("runner-file records written by a helper function, per call site", () =
     });
 });
 
+describe("a helper call that is not substituted keeps the record of unknown name", () => {
+    const sources = (extra: string) => [
+        {
+            path: ".github/workflows/w.yml",
+            text: "on: issues\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - id: a\n        uses: ./.github/actions/a\n",
+        },
+        { path: ".github/actions/a/action.yml", text: "name: a\nruns:\n  using: node20\n  main: index.js\n" },
+        {
+            path: ".github/actions/a/index.js",
+            text: `const fs = require("fs");\nfunction put(name, value) {\n  fs.appendFileSync(process.env.GITHUB_OUTPUT, \`\${name}=\${value}\\n\`);\n}\nput("kind", "bug");\n${extra}`,
+        },
+    ];
+    const unnamed = (extra: string) =>
+        [...buildGraph(sources(extra), "x").graph.nodes.values()].filter(
+            (n) => n.type === "ResourceVersion" && n.name === null
+        ).length;
+    it("only when some call is not substituted (a spread argument)", () => {
+        expect(unnamed("")).toBe(0);
+        expect(unnamed('put(...["x", "y"]);\n')).toBe(1);
+    });
+});
+
 describe("computed module specifiers", () => {
     const t = js("const m = process.env.MOD;\nconst x = require(m);\nimport(m).then(() => 0);\nuse(x);\n");
     it("flow into the unresolved module they select (require and import())", () => {
