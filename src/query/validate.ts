@@ -28,6 +28,22 @@ const FORBIDDEN =
     /(?<![.\w])(CREATE|MERGE|SET|DELETE|DETACH|REMOVE|DROP|ALTER|COPY|LOAD|EXPORT|IMPORT|ATTACH|USE|INSTALL|CALL|BEGIN|COMMIT|ROLLBACK|CHECKPOINT|PROJECT)(?!\w)/i;
 const READ_START = /^\s*(MATCH|OPTIONAL\s+MATCH|WITH|UNWIND|RETURN)\b/i;
 
+/** Whether an `EXISTS { … }` subquery assigns a named path (`p = (…)`): LadybugDB 0.21.2 evaluates such a subquery to
+ * false when the path is used (verified: `WHERE ALL(hop IN rels(p) …)` inside EXISTS gives 0 rows where the same plain
+ * MATCH gives 5). `code` has its strings and comments removed. */
+function namedPathInExists(code: string): boolean {
+    for (const m of code.matchAll(/\bEXISTS\s*\{/gi)) {
+        let depth = 0;
+        let end = m.index! + m[0].length - 1;
+        for (; end < code.length; end++) {
+            if (code[end] === "{") depth++;
+            else if (code[end] === "}" && --depth === 0) break;
+        }
+        if (/(?<![.\w$])[A-Za-z_]\w*\s*=\s*\(/.test(code.slice(m.index!, end))) return true;
+    }
+    return false;
+}
+
 /** Why `query` is not a single read-only statement returning `columns`, or null. */
 export function cypherProblem(query: string, columns: readonly string[] = ["id"]): string | null {
     const code = query.replace(NOT_CODE, " ");
@@ -35,6 +51,8 @@ export function cypherProblem(query: string, columns: readonly string[] = ["id"]
     const bad = FORBIDDEN.exec(code);
     if (bad) return `'${bad[1]}' is not allowed (queries are read-only)`;
     if (!READ_START.test(code)) return "must start with MATCH, OPTIONAL MATCH, WITH, UNWIND or RETURN";
+    if (namedPathInExists(code))
+        return "a named path inside EXISTS { } silently matches nothing in LadybugDB 0.21.2 (e.g. `p = (a)-[*]->(b) WHERE ALL(r IN rels(p) …)`); filter the relationships in the pattern instead: `-[:REL*1..n (r, n | WHERE …)]->`";
     // shortcut: a textual check of the last RETURN clause; the engine also checks each row's `id` when it runs.
     const ret = code.slice(code.search(/\bRETURN\b(?![\s\S]*\bRETURN\b)/i));
     const missing = columns.filter((c) => !new RegExp(`\\b${c}\\b`).test(ret));

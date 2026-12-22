@@ -177,6 +177,18 @@ describe("validation", () => {
             expect(cypherProblem(q)).not.toBeNull();
     });
 
+    it("refuses a named path inside EXISTS, which LadybugDB silently evaluates to false", () => {
+        const named =
+            "MATCH (s:Node) WHERE EXISTS { MATCH p = (s)-[:FLOWS_TO*1..4]->(e:Node {type: 'Expression'}) WHERE ALL(h IN rels(p) WHERE h.idx = 0) } RETURN s.id AS id";
+        expect(cypherProblem(named)).toMatch(/named path inside EXISTS/);
+        for (const ok of [
+            "MATCH (s:Node) WHERE EXISTS { MATCH (s)-[:FLOWS_TO*1..4 (r, n | WHERE r.idx = 0)]->(e:Node {type: 'E'}) } RETURN s.id AS id",
+            "MATCH (s:Node) WHERE EXISTS { MATCH (s)-[r:FLOWS_TO]->(e:Node) WHERE e.line = (s.line + 1) } RETURN s.id AS id",
+            "MATCH p = (s:Node)-[:FLOWS_TO*1..2]->(e:Node) WHERE ALL(h IN rels(p) WHERE h.idx = 0) RETURN s.id AS id",
+        ])
+            expect(cypherProblem(ok)).toBeNull();
+    });
+
     it("selects rules by rule set and id, running the rules they chain after", () => {
         const rules = [
             { ...rule, id: "a/1", ruleset: ["s"] },
