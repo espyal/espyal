@@ -20,11 +20,19 @@ export class GraphDb {
         private readonly conn: lbug.Connection
     ) {}
 
+    private static async connect(db: lbug.Database): Promise<GraphDb> {
+        const out = new GraphDb(db, new lbug.Connection(db, 2));
+        // Statements are kept (see prepare). Under the default scope (BOTH) a kept statement also holds its last run's
+        // buffer-pool memory until it is collected, which fills the pool on large graphs; NONE keeps only the compiled
+        // form, so memory is released when each run ends.
+        await out.query("CALL enable_cached_prepared_statement='NONE'");
+        return out;
+    }
+
     /** Open an existing database read-only. */
     static async open(path: string): Promise<GraphDb> {
         if (!existsSync(path)) throw new Error(`espyal: no graph database at ${path}`);
-        const db = new lbug.Database(path, BUFFER_POOL, true, true, MAX_DB_SIZE);
-        const out = new GraphDb(db, new lbug.Connection(db, 2));
+        const out = await GraphDb.connect(new lbug.Database(path, BUFFER_POOL, true, true, MAX_DB_SIZE));
         // Refuse a database of another schema version before any other query relies on its tables.
         let version: unknown = null;
         try {
@@ -56,8 +64,7 @@ export class GraphDb {
             rmSync(path, { force: true });
             rmSync(`${path}.wal`, { force: true });
         }
-        const db = new lbug.Database(path, BUFFER_POOL, true, false, MAX_DB_SIZE);
-        const out = new GraphDb(db, new lbug.Connection(db, 2));
+        const out = await GraphDb.connect(new lbug.Database(path, BUFFER_POOL, true, false, MAX_DB_SIZE));
         try {
             await out.load(g, sources, meta);
         } finally {
@@ -68,8 +75,7 @@ export class GraphDb {
     /** A database in memory holding the graph (`espyal scan` without `--db`): nothing is written to disk. Writable, as
      * LadybugDB has no read-only in-memory mode; query packs run only read-only Cypher (checked when they load). */
     static async memory(g: Graph, sources: Source[], meta: Record<string, string | number>): Promise<GraphDb> {
-        const db = new lbug.Database(":memory:", BUFFER_POOL, true, false, MAX_DB_SIZE);
-        const out = new GraphDb(db, new lbug.Connection(db, 2));
+        const out = await GraphDb.connect(new lbug.Database(":memory:", BUFFER_POOL, true, false, MAX_DB_SIZE));
         try {
             await out.load(g, sources, meta);
         } catch (e) {
@@ -117,11 +123,9 @@ export class GraphDb {
         await this.query("CHECKPOINT");
     }
 
-    /** Run an openCypher query; returns the last statement's rows. */
+    /** Run one openCypher statement; returns its rows. */
     async query(cypher: string, params?: Record<string, unknown>): Promise<Record<string, unknown>[]> {
-        const res = params
-            ? await this.conn.execute(await this.conn.prepare(cypher), params as never)
-            : await this.conn.query(cypher);
+        const res = await this.conn.execute(await this.prepare(cypher), (params ?? {}) as never);
         const all = (Array.isArray(res) ? res : [res]) as lbug.QueryResult[];
         try {
             return await all[all.length - 1].getAll();
@@ -133,14 +137,24 @@ export class GraphDb {
     /** Compile `cypher` without running it: the error message, or null when it compiles. */
     async check(cypher: string): Promise<string | null> {
         try {
-            const stmt = await this.conn.prepare(cypher);
+            const stmt = await this.prepare(cypher);
             return stmt.isSuccess() ? null : stmt.getErrorMessage();
         } catch (e) {
             return (e as Error).message;
         }
     }
 
+    // Compiling costs more than running on small graphs: rule packs check ~115 texts, then run them per sink and
+    // per interceptor, so each text is compiled once per connection. Statements die with it (cleared on close).
+    private statements = new Map<string, Promise<lbug.PreparedStatement>>();
+    private prepare(cypher: string): Promise<lbug.PreparedStatement> {
+        let s = this.statements.get(cypher);
+        if (!s) this.statements.set(cypher, (s = this.conn.prepare(cypher)));
+        return s;
+    }
+
     async close() {
+        this.statements.clear();
         await this.conn.close();
         await this.db.close();
     }
