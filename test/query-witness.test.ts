@@ -49,6 +49,14 @@ describe("sinks along one flow", () => {
         expect(lines((await run(rule("t/all"))).findings)).toEqual([11, 12, 21]);
     });
 
+    it("a bound hit going on from a sink does not truncate the finding there", async () => {
+        const res = await run(rule("t/bounded", { bounds: { maxDepth: 7 } }));
+        const f = res.findings.find((x) => x.location.startLine === 12)!;
+        expect(f.evidence.path!.edges).toHaveLength(7);
+        expect(f.uncertainty.map((u) => u.kind)).not.toContain("truncated");
+        expect(res.unknowns.some((u) => u.reason === "truncated" && u.end?.node === f.location.node)).toBe(true);
+    });
+
     it("an exclusion that drops the first sink keeps the later one", async () => {
         const res = await run(rule("t/not-show", { exclusions: [ofCommand("show")] }));
         expect(lines(res.findings)).toEqual([11, 21]);
