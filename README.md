@@ -17,8 +17,9 @@ and data flow; local JavaScript actions (`runs.using: node*`) and `node f.js` ru
 inputs, arguments and environment, and `@actions/core` / `fs` / `process` effects reach the runner model. A registry
 of source-cited action summaries models `actions/github-script` (whose inline `script:` is parsed as JavaScript),
 `actions/checkout`, the artifact actions and `actions/cache` at verified versions only; every row a summary adds is
-marked `source: "summary"`, and every other external action stays opaque. Nothing analysed is executed. It does not
-detect vulnerabilities yet.
+marked `source: "summary"`, and every other external action stays opaque. Nothing analysed is executed. Security
+rules are not part of the engine: `espyal scan` runs the rules of a query pack you choose (`espyal-queries`) over the
+graph and prints findings as text, JSON or SARIF 2.1.0.
 
 ## Install
 
@@ -40,7 +41,14 @@ espyal graph inspect graph.db <nodeId>                 # one node, its relations
 espyal graph flow graph.db --from <nodeId>              # where a value goes (--to: where it comes from)
 espyal graph flow graph.db --from <a> --to <b> --format json   # paths between, with invocation contexts
 espyal graph export graph.db --format json             # or --format dot; -o <file>
+espyal scan ./repository --queries ../espyal-queries     # findings; --format json|sarif, -o <file>, --db <file>
+espyal graph findings graph.db --queries ../espyal-queries   # the same rules over an existing database
+espyal rules list --queries ../espyal-queries          # the pack's rules (rules explain <id>: one rule)
 ```
+
+The query pack comes from `--queries`, else `ESPYAL_QUERIES`, else an `espyal-queries` package installed next to
+espyal. A pack inside the scanned repository is refused, so install espyal and the pack outside the checkout you scan
+(globally, or in a separate tools directory), not as dependencies of that repository.
 
 The database is LadybugDB (embedded, openCypher). Every node lives in one `Node` table:
 
