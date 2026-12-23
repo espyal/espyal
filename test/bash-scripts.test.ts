@@ -390,7 +390,8 @@ describe("resolution", () => {
             workspace: "assumed-checkout",
         });
         const repo = t.h.one("Repository");
-        expect(t.g.out(repo.id, "CONTAINS").at(-1)).toMatchObject({ to: py.id, idx: 5 });
+        // (tools/notes, run directly though not a shell file, follows: its READ links the repository file.)
+        expect(t.g.out(repo.id, "CONTAINS").find((e) => e.to === py.id)).toMatchObject({ idx: 5 });
         expect(t.h.all("File", { name: "README.md" })).toEqual([]);
         const end = t.f
             .trace({ from: [input(t, "v")] })
