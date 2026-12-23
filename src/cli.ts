@@ -1,12 +1,16 @@
 #!/usr/bin/env node
-import { existsSync, statSync, writeFileSync } from "node:fs";
-import { Command } from "commander";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { Command, InvalidArgumentError } from "commander";
 import { exportGraph, inspect, resources, stats, toDot } from "./commands.js";
 import { FlowGraph, type FlowPath, type TraceResult } from "./flow.js";
 import { SCHEMA_SOURCE } from "./gha/schema.js";
 import { GraphDb } from "./store.js";
 
-const pkg = { name: "espyal", version: "0.1.0" };
+// One version for --version, Meta.generator and the findings output (query/run.ts reads the same file).
+const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+    name: string;
+    version: string;
+};
 
 /** Open the database, run `fn`, always close; errors print as `[!]` and exit 1. */
 const withDb = async (path: string, fn: (db: GraphDb) => Promise<void>) => {
@@ -16,6 +20,11 @@ const withDb = async (path: string, fn: (db: GraphDb) => Promise<void>) => {
     } finally {
         await db.close();
     }
+};
+/** A non-negative integer option value; anything else is a usage error (exit 1). */
+const count = (v: string) => {
+    if (!/^\d+$/.test(v)) throw new InvalidArgumentError("expected a non-negative integer");
+    return Number(v);
 };
 const out = (s: string, file?: string) => (file ? writeFileSync(file, s) : process.stdout.write(s));
 
@@ -147,9 +156,9 @@ graph
     .option("--from <ids...>", "Start node id(s): forward, to every place the value stops")
     .option("--to <ids...>", "End node id(s): backward, from every origin (with --from: paths between)")
     .option("--context <sites>", "Comma-separated invocation sites (Step / Job ids, outermost first) to start in")
-    .option("--max-depth <n>", "Most hops per path", "100")
-    .option("--max-call-depth <n>", "Most nested invocations on a path", "8")
-    .option("--max-paths <n>", "Most paths to print", "200")
+    .option("--max-depth <n>", "Most hops per path", count, 100)
+    .option("--max-call-depth <n>", "Most nested invocations on a path", count, 8)
+    .option("--max-paths <n>", "Most paths to print", count, 200)
     .option("--format <format>", "text or json", "text")
     .action(
         (
@@ -158,9 +167,9 @@ graph
                 from?: string[];
                 to?: string[];
                 context?: string;
-                maxDepth: string;
-                maxCallDepth: string;
-                maxPaths: string;
+                maxDepth: number;
+                maxCallDepth: number;
+                maxPaths: number;
                 format: string;
             }
         ) =>
@@ -171,9 +180,9 @@ graph
                     from: o.from,
                     to: o.to,
                     context: o.context ? o.context.split(",") : [],
-                    maxDepth: Number(o.maxDepth),
-                    maxCallDepth: Number(o.maxCallDepth),
-                    maxPaths: Number(o.maxPaths),
+                    maxDepth: o.maxDepth,
+                    maxCallDepth: o.maxCallDepth,
+                    maxPaths: o.maxPaths,
                 });
                 out(o.format === "json" ? JSON.stringify(r, null, 2) + "\n" : flowText(fg, r));
             })
@@ -320,6 +329,8 @@ queryOptions(
 ).action((repository: string, o: QueryOpts & { db?: string }) => {
     if (!existsSync(repository) || !statSync(repository).isDirectory())
         throw new Error(`${repository} is not a directory`);
+    // Checked before any work; scan has no --force (GraphDb.write's message would suggest one).
+    if (o.db && existsSync(o.db)) throw new Error(`${o.db} exists: scan --db never overwrites a database`);
     return findings(
         o,
         async (t) => {
