@@ -330,6 +330,23 @@ describe("initial versions, source and composite actions", () => {
         expect(t.seen(t.h.one("ShellCommand", { name: "source" }).id)).toEqual([v.id]);
     });
 
+    it("records the READ of a RUNNER_TEMP file run as a script or by an interpreter, and not of a parsed one", () => {
+        const t = build({
+            [WF]: wf(
+                run('echo "make" > "$RUNNER_TEMP/b.sh"\necho "print(1)" > "$RUNNER_TEMP/p.py"'),
+                run('bash "$RUNNER_TEMP/b.sh"\npython3 "$RUNNER_TEMP/p.py"\nbash scripts/s.sh')
+            ),
+            "scripts/s.sh": "echo hi\n",
+        });
+        const [b] = t.versionsOf(t.file("b.sh").id);
+        const [p] = t.versionsOf(t.file("p.py").id);
+        const cmd = (name: string, i = 0) =>
+            t.h.all("ShellCommand", { name }).filter((c) => t.h.props(c).kind !== "external")[i].id;
+        expect(t.seen(cmd("bash"))).toEqual([b.id]);
+        expect(t.seen(cmd("python3"))).toEqual([p.id]);
+        expect(t.seen(cmd("bash", 1))).toEqual([]);
+    });
+
     it("lets a composite action's file write reach the caller's later step, on return from the calling step", () => {
         const t = build({
             [WF]: wf(["      - uses: ./.github/actions/gen"], run("cat gen.conf > used.txt")),

@@ -337,7 +337,8 @@ export function runnerOperations(
         const text = posix.normalize(rel);
         return text === ".." || text.startsWith("../") ? unknown(`path leaves the ${base} directory`) : { base, text };
     };
-    // The operations: FileWrite / FileRead nodes, and `source` of a file Phase 4 could not resolve (READS only).
+    // The operations: FileWrite / FileRead nodes, and a file that `source`, a script or an interpreter command runs where
+    // Phase 4 could not resolve it to a parsed file (READS only: a computed `$RUNNER_TEMP/x.sh`, a file written earlier).
     const found: { node: string; kind: ResourceOperation["kind"]; w: NodeRow | null; flows?: false }[] = [];
     for (const n of g.nodes.values()) {
         if ((n.type !== "FileWrite" && n.type !== "FileRead") || n.language !== LANGUAGE) continue;
@@ -346,7 +347,9 @@ export function runnerOperations(
         found.push({ node: n.id, kind: n.type === "FileRead" ? "read" : props(n.id).append ? "append" : "write", w });
     }
     for (const c of infos.values()) {
-        const to = c.kind === "source" ? g.out(c.id, "CALLS_SCRIPT").map((e) => g.node(e.to)) : [];
+        const to = ["source", "script", "interpreter"].includes(c.kind)
+            ? g.out(c.id, "CALLS_SCRIPT").map((e) => g.node(e.to))
+            : [];
         const u = to.every((t) => t.type === "UnresolvedReference") ? to[0] : undefined;
         const w = u && g.out(u.id, "DERIVED_FROM")[0] && g.node(ast(u.id));
         if (w?.type === "Word") found.push({ node: c.id, kind: "read", w, flows: false });
