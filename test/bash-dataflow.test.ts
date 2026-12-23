@@ -421,6 +421,23 @@ describe("shell streams, files and boundaries", () => {
         ]);
     });
 
+    it("gives an external program printing to the log a stdout into the script's, but not a script or interpreter", () => {
+        const t = sh("gh api repos/o/r/commits --jq '.[].commit.message'\npython3 tools/run.py\n./scripts/build.sh");
+        const stdout = (code: string) =>
+            t.h.out(t.command(code).id, "DECLARES").filter((n) => n.type === "StandardStream" && n.name === "stdout");
+        const [o] = stdout("gh api repos/o/r/commits --jq '.[].commit.message'");
+        expect(o).toBeDefined();
+        expect(t.f.trace({ from: [o.id] }).paths.map((p) => p.nodes.at(-1)!.type)).toEqual(["StandardStream"]);
+        expect(stdout("python3 tools/run.py")).toEqual([]);
+        expect(stdout("./scripts/build.sh")).toEqual([]);
+    });
+
+    it("passes an encoder's input to its output (a reversible transform), captured or piped", () => {
+        const t = sh('A=v\nS=$(printf "u:%s" "$A" | base64 -w0)\necho "$S"\necho "$A" | base64 -d > f.json');
+        expect(t.kinds(t.path(t.assign("A=v"), t.read("$S"))!)).toContain("transform/FILTER");
+        expect(t.path(t.assign("A=v"), t.sem("FileWrite", "> f.json").id)).not.toBeNull();
+    });
+
     it("ends at eval, interpreters, dynamic commands, scripts and external commands", () => {
         const t = sh(
             [

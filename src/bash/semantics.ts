@@ -33,8 +33,12 @@ import { nodeId, type Rel } from "../schema.js";
 import { LANGUAGE, SHELL_EXT, shellDiagnostic, type ShellNode, type ShellResult } from "./frontend.js";
 
 /** Commands whose standard input reaches their standard output (`transform`, possible). Everything else that is not a
- * builtin or function is opaque: its arguments and input end there, its output has no inflow. */
-export const FILTERS = new Set(["cat", "tee", "tr", "head", "tail", "cut", "sort", "uniq", "grep", "sed", "awk", "jq"]);
+ * builtin or function is opaque: its arguments and input end there, its output has no inflow. The encoders and dumps
+ * (base64(1), base32(1), basenc(1), xxd(1), rev(1), od(1), hexdump(1), uuencode(1)) print a reversible form of their
+ * input (decoding with `-d` too). */
+export const FILTERS = new Set(
+    "cat tee tr head tail cut sort uniq grep sed awk jq base64 base32 basenc xxd rev od hexdump uuencode".split(" ")
+);
 /** Programs that run code of another language: their arguments end as `unsupported-language`, except `node` /
  * `nodejs` running a parsed JavaScript file (bound as a program, see Program). */
 /** Node.js options whose value is the next word when not written `--opt=value` (cli.md, v24). */
@@ -1700,11 +1704,12 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
             if (FILTERS.has(name ?? "") && fromIn(false))
                 flow(inp.get(), out.get(), { kind: "transform", certainty: "possible", via: "FILTER" });
             if (out.made && !captured) toOut();
-            // Opaque programs: their output (not modelled from their arguments) matters where it is captured.
+            // Opaque programs: their output (not modelled from their arguments) matters where it is captured, and for an
+            // external program also where it prints to the job log (`gh api … --jq …`: text the runner reads).
             const opaque = ["external", "interpreter", "script", "source", "dynamic"].includes(k.kind) || k.evaluates;
             // A filter reading a file operand (`jq . f.json`) is opaque output too: no flow from its arguments.
             if (opaque) {
-                if (c.io.stdout && !c.io.stdout.log) toOut();
+                if (c.io.stdout && (!c.io.stdout.log || k.kind === "external")) toOut();
                 if (!FILTERS.has(name ?? "")) fromIn(false);
             }
             for (const w of args) if (!used.has(w) && expr(w, s, c, true)) flow(w.id, id, ARGUMENT);
