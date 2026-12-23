@@ -1701,6 +1701,20 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
                     else if (fromIn(false)) flow(inp.get(), f, { kind: "value", via: "STDOUT" });
                 });
             }
+            // `docker login` stores the credential it is given (--password-stdin, -p/--password) in the client's own
+            // file, base64 of user:password (docker login reference, "Credential stores": $HOME/.docker/config.json
+            // without a credential helper). A FileWrite of that fixed path, on the `login` word.
+            if (name === "docker" && restText[0] === "login") {
+                const f = sem("FileWrite", rest[0], "", { path: "~/.docker/config.json", append: false, fixed: true });
+                edge("DECLARES", id, f, undefined, "credential");
+                const pw = restText.findIndex((t) => t === "-p" || t === "--password");
+                if (pw > 0 && rest[pw + 1] && expr(rest[pw + 1], s, c, true)) {
+                    used.add(rest[pw + 1]);
+                    flow(rest[pw + 1].id, f, { kind: "transform", via: "ARGUMENT" });
+                }
+                if (restText.includes("--password-stdin") && fromIn(false))
+                    flow(inp.get(), f, { kind: "transform", via: "STDIN" });
+            }
             if (FILTERS.has(name ?? "") && fromIn(false))
                 flow(inp.get(), out.get(), { kind: "transform", certainty: "possible", via: "FILTER" });
             if (out.made && !captured) toOut();

@@ -362,12 +362,16 @@ export function runnerOperations(
     };
     // The operations: FileWrite / FileRead nodes, and a file that `source`, a script or an interpreter command runs where
     // Phase 4 could not resolve it to a parsed file (READS only: a computed `$RUNNER_TEMP/x.sh`, a file written earlier).
-    const found: { node: string; kind: ResourceOperation["kind"]; w: NodeRow | null; flows?: false }[] = [];
+    const found: { node: string; kind: ResourceOperation["kind"]; w: NodeRow | null; flows?: false; home?: string }[] =
+        [];
     for (const n of g.nodes.values()) {
         if ((n.type !== "FileWrite" && n.type !== "FileRead") || n.language !== LANGUAGE) continue;
         const at = g.node(ast(n.id));
-        const w = at.type === "Redirect" ? (kids(at.id, "word")[0] ?? null) : at;
-        found.push({ node: n.id, kind: n.type === "FileRead" ? "read" : props(n.id).append ? "append" : "write", w });
+        // A program's own file (`fixed`: docker login's config): its path prop, `~/…`, not the word it is anchored on.
+        const fixed = props(n.id).fixed ? String(props(n.id).path) : undefined;
+        const w = fixed ? null : at.type === "Redirect" ? (kids(at.id, "word")[0] ?? null) : at;
+        const kind = n.type === "FileRead" ? "read" : props(n.id).append ? "append" : "write";
+        found.push({ node: n.id, kind, w, home: fixed?.replace(/^~\//, "") });
     }
     for (const c of infos.values()) {
         const to = ["source", "script", "interpreter"].includes(c.kind)
@@ -387,7 +391,7 @@ export function runnerOperations(
     }
     const after = (root: string, id: string) => (exits.get(root) ?? []).some((x) => x < g.node(id).startOffset!);
     const raw: (ResourceOperation & { key: number[] })[] = [];
-    for (const { node, kind, w, flows } of found) {
+    for (const { node, kind, w, flows, home } of found) {
         const at = ast(node);
         const here = climb(at);
         const a = byRoot.get(here.root);
@@ -400,9 +404,11 @@ export function runnerOperations(
             const sites = c.sites.map((s) => ({ ...climb(ast(s)), id: s }));
             const path: PathRef = target
                 ? { base: "runner-file", text: target }
-                : w
-                  ? resolve(w, cwd, startOf(c), c.sites)
-                  : unknown("path not static");
+                : home
+                  ? { base: "home", text: home }
+                  : w
+                    ? resolve(w, cwd, startOf(c), c.sites)
+                    : unknown("path not static");
             raw.push({
                 node,
                 kind,

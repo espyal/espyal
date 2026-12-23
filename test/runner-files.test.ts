@@ -267,6 +267,22 @@ describe("path resolution", () => {
         expect(t.path(second, env)).toBeNull();
     });
 
+    it("models docker login's credential file in the home directory, fed by --password-stdin and -p", () => {
+        const t = build({
+            [WF]: wf(
+                run('echo "$(date)" | docker login r.example -u ci --password-stdin\ndocker login -p "$(date +%N)" r2'),
+                run("cat ~/.docker/config.json > copy.json\ndocker logout")
+            ),
+        });
+        expect(t.fileNames()).toContain("home:.docker/config.json");
+        const write = t.h.all("FileWrite").filter((n) => t.h.props(n).fixed);
+        expect(write).toHaveLength(2);
+        expect(t.path(t.at("CmdSubst", WF, "$(date)"), write[0].id)).not.toBeNull();
+        // The second login rewrites the file: only its credential is in the later read.
+        expect(t.path(t.at("CmdSubst", WF, "$(date +%N)"), t.at("FileWrite", WF, "> copy.json"))).not.toBeNull();
+        expect(t.path(t.at("CmdSubst", WF, "$(date)"), t.at("FileWrite", WF, "> copy.json"))).toBeNull();
+    });
+
     it("never invents a path outside the workspace", () => {
         const t = build({ [WF]: wf(run('echo a > ../up.txt\necho b > /tmp/abs.txt\necho c > "$X/x.txt"')) });
         expect(t.fileNames()).toEqual(["unknown:?", "absolute:/tmp/abs.txt", "unknown:?"]);
