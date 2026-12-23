@@ -357,7 +357,11 @@ describe("actions/checkout", () => {
         const [u] = t.h.out(cmd.id, "CALLS_SCRIPT");
         expect(u.type).toBe("UnresolvedReference");
         expect(t.g.out(u.id, "REFERS_TO")).toEqual([]);
-        const [r] = t.g.edges.filter((e) => e.rel === "READS" && e.from === cmd.id).map((e) => t.P(e.props));
+        // (The script's own READ of the file, as an unresolved script, carries only its access.)
+        const r = t.g.edges
+            .filter((e) => e.rel === "READS" && e.from === cmd.id)
+            .map((e) => t.P(e.props))
+            .find((p) => p.snapshot);
         expect(r).toMatchObject({
             snapshot: "not-assumed",
             path: "tools/x.sh",
