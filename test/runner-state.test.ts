@@ -4,6 +4,7 @@
 import { describe, expect, it } from "vitest";
 import { FlowGraph, type FlowPath } from "../src/flow.js";
 import { buildGraph } from "../src/generate.js";
+import { records } from "../src/gha/runner/state.js";
 import { ALLOWED, helpers } from "./helpers.js";
 
 const WF = ".github/workflows/w.yml";
@@ -508,5 +509,32 @@ describe("runner state graph integrity", () => {
         ]);
         const [a] = t.versions("A");
         expect(t.h.props(a)).toMatchObject({ format: "line", content: "known", certainty: "definite" });
+    });
+});
+
+describe("env-file records with a dynamic heredoc delimiter", () => {
+    it("closes the record at a later line repeating the delimiter's values, not at the first static line", () => {
+        const recs = records([
+            { text: "a<<" },
+            { value: "d" },
+            { text: "\n" },
+            { value: "v" },
+            { text: "\nstatic\n" },
+            { value: "d" },
+            { text: "\nb=1\n" },
+        ]);
+        expect(recs[0]).toMatchObject({ name: "a", known: true });
+        expect(recs[0].possible).toBeUndefined();
+        expect(recs[0].value).toEqual([{ value: "v" }, { text: "\n" }, { text: "static" }]);
+        expect(recs[1]).toMatchObject({ name: "b", known: true, format: "line" });
+        // Another value on the closing line (a different variable read): the next static line may close it.
+        const other = records([
+            { text: "a<<" },
+            { value: "d" },
+            { text: "\nstatic\n" },
+            { value: "e" },
+            { text: "\n" },
+        ]);
+        expect(other[0]).toMatchObject({ name: "a", known: false, possible: true });
     });
 });

@@ -705,38 +705,6 @@ export function nodeModels(g: Graph) {
         }
         return { conditional, fn: false };
     };
-    /** A heredoc `NAME<<D … D` whose delimiter D is dynamic text that the same write repeats as a whole line (the same
-     * values, read once per call: a helper's `const delimiter = …`), with D as static text: the runner layer closes a
-     * dynamic delimiter only at a static line, so the record would otherwise run over the next records. The value
-     * segments stay dynamic (they may still hold lines of their own: records of unknown name). shortcut: only for
-     * per-site helper records; the general fix is a dynamic-delimiter match in the runner's record parser
-     * (src/gha/runner/state.ts records()). */
-    const closeDelimiters = (content: Segment[]): Segment[] => {
-        const lines: Segment[][] = [[]];
-        for (const x of content)
-            if ("text" in x)
-                x.text.split("\n").forEach((t, i) => {
-                    if (i) lines.push([]);
-                    if (t) lines.at(-1)!.push({ text: t });
-                });
-            else lines.at(-1)!.push(x);
-        const same = (a: Segment[], b: Segment[]) => JSON.stringify(a) === JSON.stringify(b);
-        for (const [li, l] of lines.entries()) {
-            const k = l.findIndex((x) => "text" in x && x.text.includes("<<"));
-            if (k < 0) continue;
-            const t = (l[k] as { text: string }).text;
-            const d = [
-                ...(t.slice(t.indexOf("<<") + 2) ? [{ text: t.slice(t.indexOf("<<") + 2) }] : []),
-                ...l.slice(k + 1),
-            ];
-            if (!d.some((x) => "value" in x)) continue;
-            const ends = lines.slice(li + 1).filter((x) => same(x, d));
-            if (!ends.length) continue;
-            l.splice(k, l.length - k, { text: `${t.slice(0, t.indexOf("<<") + 2)}<delimiter>` });
-            for (const e of ends) e.splice(0, e.length, { text: "<delimiter>" });
-        }
-        return lines.flatMap((l, i) => (i ? [{ text: "\n" }, ...l] : l));
-    };
     /** The written text of an operation in a function whose content splices the function's own parameters (a helper
      * `setOutput(name, value)` appending `${name}<<…` to GITHUB_OUTPUT): one content per call site of the function in
      * its module, each parameter replaced by that site's argument (its static text, else its value); `complete` when
@@ -766,14 +734,12 @@ export function nodeModels(g: Graph) {
             callers.delete(n.id);
             out.push({
                 at: n.start,
-                content: closeDelimiters(
-                    content.map((x, i) => {
-                        const a = params[i] ? at(params[i]!.idx)! : null;
-                        if (!a) return x;
-                        const st = staticString(m, a);
-                        return st !== null ? { text: st } : { ...x, value: a.id };
-                    })
-                ),
+                content: content.map((x, i) => {
+                    const a = params[i] ? at(params[i]!.idx)! : null;
+                    if (!a) return x;
+                    const st = staticString(m, a);
+                    return st !== null ? { text: st } : { ...x, value: a.id };
+                }),
             });
         }
         return out.length ? { sites: out, complete: !callers.size } : null;

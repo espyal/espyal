@@ -84,6 +84,7 @@ function lines(segs: Tagged[]): Line[] {
 }
 const isStatic = (l: Segment[]) => l.every((s) => "text" in s);
 const textOf = (l: Segment[]) => l.map((s) => ("text" in s ? s.text : "")).join("");
+const sameValue = (a: Tagged, b: Tagged) => !("text" in a) && !("text" in b) && a.value === b.value;
 const valuesOf = (segs: Tagged[]) => segs.filter((s): s is Value => !("text" in s));
 /** One record without a name per operation that writes dynamic text: it may contain records of any name. A value
  * inside a heredoc it cannot close (`delimited`: @actions/core's random delimiter, J4) starts none. */
@@ -100,7 +101,8 @@ const unnamedOf = (segs: Tagged[]): Rec[] => {
 /**
  * Records of an env file (Q1, implementation: FileCommandManager.cs EnvFileKeyValuePairs 353-496). Whichever of `=` and
  * `<<` comes first in the line decides the form; nothing is trimmed; empty lines are skipped. `NAME<<DELIM`: the value
- * is the lines up to one equal to DELIM; with a dynamic delimiter, up to the next static line (which may close it).
+ * is the lines up to one equal to DELIM; with a dynamic delimiter, up to a later line that repeats it (the same values),
+ * else up to the next static line (which may close it).
  * Any dynamic segment may contain newlines, so it may start records of its own: one record without a name carries them.
  * `content`: the whole text the step wrote to the file (Q1: the runner parses the file once, after the step).
  */
@@ -130,13 +132,22 @@ export function records(content: Tagged[]): Rec[] {
             const name = head.slice(0, hd);
             const delimiter = isStatic(l) ? head.slice(hd + 2) : null;
             if (delimiter === "") continue; // rejected by the runner ("<<" with nothing after it)
+            // A dynamic delimiter that a later line repeats exactly (the same values: one variable read twice by the
+            // same write) closes there, whatever its run-time text; otherwise the next static line may close it.
+            const rest = [...(head.slice(hd + 2) ? [{ text: head.slice(hd + 2) }] : []), ...l.slice(1)];
+            const repeated = (x: Tagged[]) =>
+                x.length === rest.length &&
+                x.every((y, k) =>
+                    "text" in y ? y.text === (rest[k] as { text?: string }).text : sameValue(y, rest[k])
+                );
+            const again = delimiter === null ? ls.findIndex((x, k) => k > i && repeated(x.segs)) : -1;
             let j = i + 1;
             while (
                 j < ls.length &&
-                !(
-                    isStatic(ls[j].segs) &&
-                    (delimiter === null ? ls[j].segs.length > 0 : textOf(ls[j].segs) === delimiter)
-                )
+                !(again < 0
+                    ? isStatic(ls[j].segs) &&
+                      (delimiter === null ? ls[j].segs.length > 0 : textOf(ls[j].segs) === delimiter)
+                    : j === again)
             )
                 j++;
             const found = j < ls.length;
@@ -145,10 +156,10 @@ export function records(content: Tagged[]): Rec[] {
                 value: join(ls.slice(i + 1, j)),
                 format: "heredoc",
                 delimiter: delimiter ?? undefined,
-                known: delimiter !== null && found,
-                // A dynamic delimiter, or a static one no static line closes: only dynamic text may end it (else the
-                // runner fails the step, Q1 "Matching delimiter not found").
-                possible: delimiter === null || !found ? true : undefined,
+                known: (delimiter !== null || again >= 0) && found,
+                // A dynamic delimiter no repeat closes, or a static one no static line closes: only dynamic text may
+                // end it (else the runner fails the step, Q1 "Matching delimiter not found").
+                possible: (delimiter === null && again < 0) || !found ? true : undefined,
                 ops: opsOf(ls.slice(i, j + 1)),
             });
             ends.push(j);
