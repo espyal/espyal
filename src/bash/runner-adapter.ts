@@ -307,9 +307,24 @@ export function runnerOperations(
         return "unknown";
     };
     const unknown = (reason: string): PathRef => ({ base: "unknown", text: null, reason });
+    /** The word a variable read takes its whole value from: its only definition's value word (`f="$1"`), or for a
+     * positional parameter of a shell file, the argument word at the invoking command `site`. Else null. */
+    const origin = (read: string, site: string | undefined): NodeRow | null => {
+        const into = incoming(read, "FLOWS_TO");
+        const d = into.length === 1 && JSON.parse(into[0].props!).via === "REACHES" ? g.node(into[0].from) : null;
+        if (d?.type === "Assign") return kids(d.id, "value")[0] ?? null;
+        if (d?.type !== "ShellParameter" || !site) return null;
+        const args = incoming(d.id, "FLOWS_TO").filter((e) => {
+            const ep = JSON.parse(e.props!);
+            return ep.call === "enter" && ep.site === site;
+        });
+        return args.length === 1 && g.node(args[0].from).type === "Word" ? g.node(args[0].from) : null;
+    };
     /** A path word: static, `~/rest`, or `$GITHUB_WORKSPACE` / `$RUNNER_TEMP` / `$HOME` + static `/rest`; relative
-     * paths against the start directory and the directory stack. Never an invented absolute path. */
-    const resolve = (w: NodeRow, cwd: CommandInfo["cwd"], start: string): PathRef => {
+     * paths against the start directory and the directory stack. Never an invented absolute path. A variable at the
+     * head (`"$f"`, `$1/x`) takes the path of the word it comes from (`origin`; `sites`: the invoking commands,
+     * outermost first) when that does not depend on a working directory. */
+    const resolve = (w: NodeRow, cwd: CommandInfo["cwd"], start: string, sites: string[] = []): PathRef => {
         const segs = word(w);
         const [head, ...rest] = segs;
         let base: PathRef["base"];
@@ -331,8 +346,16 @@ export function runnerOperations(
             const tail = flat(rest);
             const v =
                 head && "value" in head && plain.has(head.value) ? BASES[g.node(head.value).name ?? ""] : undefined;
-            if (!v || !isText(rest) || !(tail === "" || tail.startsWith("/"))) return unknown("path not static");
-            [base, rel] = [v, tail.slice(1) || "."];
+            if (!isText(rest) || !(tail === "" || tail.startsWith("/"))) return unknown("path not static");
+            if (v) [base, rel] = [v, tail.slice(1) || "."];
+            else {
+                const param = head && "value" in head && g.node(head.value).name?.match(/^\d+$/);
+                const o = head && "value" in head ? origin(head.value, param ? sites.at(-1) : undefined) : null;
+                const r = o ? resolve(o, "unknown", "?", param ? sites.slice(0, -1) : sites) : null;
+                if (!r || r.base === "unknown") return unknown("path not static");
+                [base, rel] = [r.base, posix.join(r.text!, tail.slice(1) || ".")];
+                if (base === "absolute") return { base, text: posix.normalize(rel) };
+            }
         }
         const text = posix.normalize(rel);
         return text === ".." || text.startsWith("../") ? unknown(`path leaves the ${base} directory`) : { base, text };
@@ -378,7 +401,7 @@ export function runnerOperations(
             const path: PathRef = target
                 ? { base: "runner-file", text: target }
                 : w
-                  ? resolve(w, cwd, startOf(c))
+                  ? resolve(w, cwd, startOf(c), c.sites)
                   : unknown("path not static");
             raw.push({
                 node,

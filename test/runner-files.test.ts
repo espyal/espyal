@@ -251,6 +251,22 @@ describe("path resolution", () => {
         expect(t.path(date, t.at("FileWrite", WF, "> c.txt"))).toBeNull();
     });
 
+    it("resolves a path held in a variable from a positional parameter to the invoking command's argument", () => {
+        const t = build({
+            [WF]: wf(
+                run('echo "$(date)" > "$RUNNER_TEMP/m/meta.env"\necho "$(date)" > meta.env'),
+                run('bash scripts/load.sh "$RUNNER_TEMP/m/meta.env"\nbash scripts/load.sh meta.env')
+            ),
+            "scripts/load.sh": '#!/bin/bash\nf="$1"\nwhile read -r l; do echo "$l" >> "$GITHUB_ENV"; done < "$f"\n',
+        });
+        const env = t.h.all("FileWrite", { file: "scripts/load.sh" })[0].id;
+        const [first, second] = t.h.all("CmdSubst", { file: WF }).map((n) => n.id);
+        expect(t.seen(t.h.all("FileRead", { file: "scripts/load.sh" })[0].id)).toHaveLength(2);
+        expect(t.path(first, env)).not.toBeNull();
+        // A relative argument depends on the directory the script runs in: not resolved here (hard negative).
+        expect(t.path(second, env)).toBeNull();
+    });
+
     it("never invents a path outside the workspace", () => {
         const t = build({ [WF]: wf(run('echo a > ../up.txt\necho b > /tmp/abs.txt\necho c > "$X/x.txt"')) });
         expect(t.fileNames()).toEqual(["unknown:?", "absolute:/tmp/abs.txt", "unknown:?"]);
