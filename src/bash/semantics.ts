@@ -19,10 +19,13 @@ import { posix } from "node:path";
 import {
     BinAritOperator as BA,
     BinCmdOperator as BC,
+    BinTestOperator as BT,
+    CaseOperator as CO,
     ParExpOperator as PE,
     ProcOperator,
     RedirOperator as RO,
     UnAritOperator as UA,
+    UnTestOperator as UT,
 } from "sh-syntax/sync";
 import type { Graph, Loc } from "../graph.js";
 import type { FlowKind } from "../gha/dataflow.js";
@@ -1164,7 +1167,9 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
             }
             stmts(conds, s, c);
             const t = s.copy();
+            narrow(conds.at(-1), t, true);
             stmts(kids(n, "then"), t, c);
+            narrow(conds.at(-1), s, false);
             const el = kid(n, "else");
             return St.merge(t, el ? ifc(el, s.copy(), c) : s);
         }
@@ -1172,6 +1177,74 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
             if (!x) return;
             if (x.type !== "Word") for (const k of kidMap.get(x) ?? []) test(k, at, s, c);
             else if (expr(x, s, c)) flow(x.id, at.id, { kind: "predicate", via: "CONDITION" });
+        }
+
+        // Narrowing (a fail-closed check): on the branch where a test is known to hold, a variable it compares with a
+        // constant word is that constant (no value), and one it matches against an anchored regular expression keeps
+        // its value through the test's operand word, so the path shows the check (the rules judge the pattern).
+        /** The variable a test operand names: `$X` or `"$X"`, without index or modifier; else undefined. */
+        function plainVar(w: ShellNode): string | undefined {
+            let parts = kids(w, "parts");
+            if (parts.length === 1 && parts[0].type === "DblQuoted") parts = kids(parts[0], "parts");
+            const p = parts.length === 1 && parts[0].type === "ParamExp" ? parts[0] : null;
+            if (!p || interpolated.has(p.id) || (kidMap.get(p) ?? []).length !== 1 || p.native.excl || p.native.length)
+                return;
+            const name = lit(kid(p, "param"));
+            return name && NAME.test(name) ? name : undefined;
+        }
+        /** A word that matches only its own text: quoted or literal parts, no glob character unquoted (`glob`). */
+        function constant(w: ShellNode, glob: boolean) {
+            return (
+                text(w) !== null &&
+                kids(w, "parts").every((p) => p.type !== "Lit" || !glob || !/[*?[\\]/.test(String(p.native.value)))
+            );
+        }
+        /** On the branch where statement or test `x` holds (`pos`) or fails, narrow what it checks in `s`. */
+        function narrow(x: ShellNode | undefined, s: St, pos: boolean): void {
+            if (!x || s.dead) return;
+            const op = x.native.op as number;
+            switch (x.type) {
+                case "Stmt":
+                    return narrow(kid(x, "cmd"), s, x.native.negated ? !pos : pos);
+                case "TestClause":
+                case "ParenTest":
+                    return narrow(kid(x, "x"), s, pos);
+                case "UnaryTest":
+                    return op === UT.TsNot ? narrow(kid(x, "x"), s, !pos) : undefined;
+                case "BinaryCmd":
+                case "BinaryTest": {
+                    const [and, or] = x.type === "BinaryCmd" ? [BC.AndStmt, BC.OrStmt] : [BT.AndTest, BT.OrTest];
+                    if ((op === and && pos) || (op === or && !pos)) {
+                        narrow(kid(x, "x"), s, pos);
+                        narrow(kid(x, "y"), s, pos);
+                    }
+                    if (x.type === "BinaryCmd") return;
+                    const [a, b] = [kid(x, "x"), kid(x, "y")];
+                    const name = a?.type === "Word" ? plainVar(a) : undefined;
+                    if (!name || b?.type !== "Word") return;
+                    // A quoted part of the pattern matches literally: only an unquoted, anchored pattern is a check.
+                    const re = kids(b, "parts").every((p) => p.type === "Lit") ? text(b) : null;
+                    if (pos && op === BT.TsReMatch && re !== null && /^\^.*[^\\]\$$/.test(re))
+                        s.def(name, { id: a!.id, kind: "value", value: true }, true);
+                    else if (
+                        (pos ? op === BT.TsMatch || op === BT.TsMatchShort : op === BT.TsNoMatch) &&
+                        constant(b, true)
+                    )
+                        s.def(name, { id: b.id, kind: "value", value: false }, true);
+                    return;
+                }
+                case "CallExpr": {
+                    // `[ "$X" = word ]`, `test "$X" != word`: a string comparison, no pattern.
+                    const ws = kids(x, "args");
+                    const t = ws.map(text);
+                    const ops = t[0] === "[" && t.at(-1) === "]" ? ws.slice(1, -1) : t[0] === "test" ? ws.slice(1) : [];
+                    const cmp = ops.length === 3 ? text(ops[1]) : null;
+                    const eq = cmp === "=" || cmp === "==" ? pos : cmp === "!=" ? !pos : false;
+                    const name = eq && plainVar(ops[0]);
+                    if (name && constant(ops[2], false))
+                        s.def(name, { id: ops[2].id, kind: "value", value: false }, true);
+                }
+            }
         }
 
         function command(n: ShellNode, s: St, c: Ctx): void {
@@ -1239,11 +1312,25 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
                 case "CaseClause": {
                     const w = kid(n, "word");
                     if (w && expr(w, s, c)) flow(w.id, n.id, { kind: "predicate", via: "CONDITION" });
+                    const items = kids(n, "items");
+                    // With `;;` only, an item's body runs exactly when one of its patterns matched; a bare `*` matches
+                    // whatever no earlier item did.
+                    const exact = items.every((it) => it.native.op === CO.Break);
+                    const name = exact && w ? plainVar(w) : undefined;
+                    const all = (it: ShellNode) =>
+                        kids(it, "patterns").some(
+                            (p) =>
+                                text(p) === "*" && p.type === "Word" && kids(p, "parts").every((q) => q.type === "Lit")
+                        );
                     let acc = s.copy(); // no pattern matched
-                    for (const it of kids(n, "items")) {
-                        for (const p of kids(it, "patterns"))
+                    if (exact && items.some(all)) acc.dead = true;
+                    for (const it of items) {
+                        const ps = kids(it, "patterns");
+                        for (const p of ps)
                             if (expr(p, s, c)) flow(p.id, n.id, { kind: "predicate", via: "CONDITION" });
                         const x = s.copy();
+                        if (name && ps.length && ps.every((p) => constant(p, true)))
+                            x.def(name, { id: ps[0].id, kind: "value", value: false }, true);
                         stmts(kids(it, "stmts"), x, c);
                         acc = St.merge(acc, x);
                     }
@@ -1252,9 +1339,12 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
                 case "BinaryCmd": {
                     const op = n.native.op as number;
                     if (op === BC.AndStmt || op === BC.OrStmt) {
-                        stmt(kid(n, "x")!, s, c);
+                        const x = kid(n, "x")!;
+                        stmt(x, s, c);
                         const t = s.copy();
+                        narrow(x, t, op === BC.AndStmt); // `y` runs when `x` held (&&) or failed (||)
                         stmt(kid(n, "y")!, t, c);
+                        narrow(x, s, op === BC.OrStmt);
                         return s.replace(St.merge(s, t));
                     }
                     return pipeline(n, s, c);

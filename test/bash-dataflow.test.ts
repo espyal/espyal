@@ -143,6 +143,50 @@ describe("shell definitions and references", () => {
     });
 });
 
+describe("shell checks that narrow a variable (fail-closed validation)", () => {
+    /** Whether the path from `X=a` to the last `$X` passes the left operand word of the `=~` test. */
+    const via = (script: string) => {
+        const t = sh(`X=a\n${script}\necho "$X"`);
+        const reads = t.h.all("ParamExp").filter((n) => n.language === "bash" && t.h.code(n) === "$X");
+        const test = t.h.all("BinaryTest").find((n) => t.h.props(n).opName === "TsReMatch")!;
+        const operand = t.graph.edges.find((e) => e.from === test.id && e.rel === "SON" && e.key === "x")!.to;
+        const p = t.path(t.assign("X=a"), reads.at(-1)!.id);
+        return !!p && p.nodes.some((n) => n.id === operand);
+    };
+
+    it("routes a value through an anchored =~ check that ends the script when it fails", () => {
+        expect(via("[[ $X =~ ^[0-9]+$ ]] || exit 1")).toBe(true);
+        expect(via('if ! [[ "$X" =~ ^[a-z]+$ ]]; then exit 1; fi')).toBe(true);
+        expect(via("[[ $X =~ ^[0-9]+$ && -n $Y ]] || exit 1")).toBe(true);
+        expect(via("if [[ $X =~ ^[0-9]+$ ]]; then :; else exit 1; fi")).toBe(true);
+    });
+
+    it("does not narrow on a check that does not fail closed, or matches literally or unanchored", () => {
+        expect(via("[[ $X =~ ^[0-9]+$ ]] || echo bad")).toBe(false);
+        expect(via("[[ $X =~ ^[0-9]+$ ]] || (exit 1)")).toBe(false);
+        expect(via('[[ $X =~ "^[0-9]+$" ]] || exit 1')).toBe(false);
+        expect(via("[[ $X =~ [0-9]+ ]] || exit 1")).toBe(false);
+        expect(via("[[ $X =~ ^[0-9]+$ || -z $Y ]] || exit 1")).toBe(false);
+    });
+
+    it("makes a value compared equal to a literal word a constant on that branch", () => {
+        const gone = (script: string) => {
+            const t = sh(`X=a\n${script}\necho "$X"`);
+            const reads = t.h.all("ParamExp").filter((n) => n.language === "bash" && t.h.code(n) === "$X");
+            return t.path(t.assign("X=a"), reads.at(-1)!.id) === null;
+        };
+        expect(gone('case "$X" in --strict|--fast) ;; *) exit 1;; esac')).toBe(true);
+        expect(gone('[ "$X" = yes ] || exit 1')).toBe(true);
+        expect(gone("[[ $X == yes ]] || exit 1")).toBe(true);
+        // A glob pattern, a missing catch-all, a fall-through item or a non-exiting branch keep the value.
+        expect(gone('case "$X" in --s*) ;; *) exit 1;; esac')).toBe(false);
+        expect(gone('case "$X" in --strict) ;; esac')).toBe(false);
+        expect(gone('case "$X" in --strict) ;& *) exit 1;; esac')).toBe(false);
+        expect(gone('[ "$X" != yes ] || exit 1')).toBe(false);
+        expect(gone("[[ $X == y* ]] || exit 1")).toBe(false);
+    });
+});
+
 describe("shell processes and scopes", () => {
     it("keeps a command-local assignment in that command's environment only", () => {
         const t = sh('X=$(date) curl https://x\necho "$X"');
