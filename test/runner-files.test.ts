@@ -237,6 +237,20 @@ describe("path resolution", () => {
         expect(t.f.boundary(t.versionsOf(sym.id)[0].id, "forward").kind).toBe("file-state");
     });
 
+    it("resolves a command-less read $(<file) in the directory of the command that holds it", () => {
+        const t = build({
+            [WF]: wf(
+                run('echo "$(date)" > n.txt'),
+                run('echo "$(<n.txt)" > a.txt\ncd sub\necho "$(<../n.txt)" > b.txt\necho "$(cd x; <n.txt)" > c.txt')
+            ),
+        });
+        const date = t.at("CmdSubst", WF, "$(date)");
+        expect(t.path(date, t.at("FileWrite", WF, "> a.txt"))).not.toBeNull();
+        expect(t.path(date, t.at("FileWrite", WF, "> b.txt"))).not.toBeNull();
+        expect(t.fileNames()).toContain("unknown:?"); // after a cd inside the substitution: unknown (hard negative)
+        expect(t.path(date, t.at("FileWrite", WF, "> c.txt"))).toBeNull();
+    });
+
     it("never invents a path outside the workspace", () => {
         const t = build({ [WF]: wf(run('echo a > ../up.txt\necho b > /tmp/abs.txt\necho c > "$X/x.txt"')) });
         expect(t.fileNames()).toEqual(["unknown:?", "absolute:/tmp/abs.txt", "unknown:?"]);

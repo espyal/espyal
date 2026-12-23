@@ -281,16 +281,30 @@ export function runnerOperations(
             ? c.start!
             : c.sites.reduce(startAt, startDirectory(g.props(c.script).workingDirectory as string | null | undefined));
     /** The directory stack where an operation runs: its command's; for a redirect of a compound statement, that of the
-     * first command inside it (none: unknown). */
+     * first command inside it; for a statement with no command (`$(<file)`), that of the command whose word holds it,
+     * unless a cd-like command runs between the two (unknown). */
     const cwdOf = (node: string, a: ShellAnalysis): CommandInfo["cwd"] => {
         const by = incoming(node, "DECLARES")[0]?.from;
         if (by && infos.has(by)) return infos.get(by)!.cwd;
         const stmt = g.node(parent.get(ast(node))!.from);
-        const first = a.commands
-            .map((c) => ({ c, n: g.node(c.ast) }))
+        const cmds = a.commands.map((c) => ({ c, n: g.node(c.ast) }));
+        const first = cmds
             .filter(({ n }) => n.startOffset! >= stmt.startOffset! && n.endOffset! <= stmt.endOffset!)
             .sort((x, y) => x.n.startOffset! - y.n.startOffset!)[0];
-        return first?.c.cwd ?? "unknown";
+        if (first) return first.c.cwd;
+        for (let x = parent.get(stmt.id)?.from; x; x = parent.get(x)?.from) {
+            const outer = cmds.find(({ c }) => c.ast === x);
+            if (!outer) continue;
+            const moved = cmds.some(
+                ({ c, n }) =>
+                    c !== outer.c &&
+                    ["cd", "pushd", "popd"].includes(c.name ?? "") &&
+                    n.startOffset! >= outer.n.startOffset! &&
+                    n.startOffset! < stmt.startOffset!
+            );
+            return moved ? "unknown" : outer.c.cwd;
+        }
+        return "unknown";
     };
     const unknown = (reason: string): PathRef => ({ base: "unknown", text: null, reason });
     /** A path word: static, `~/rest`, or `$GITHUB_WORKSPACE` / `$RUNNER_TEMP` / `$HOME` + static `/rest`; relative
