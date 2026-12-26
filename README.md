@@ -26,6 +26,9 @@ graph and prints findings as text, JSON or SARIF 2.1.0.
 Requires Node.js 22.18 or later.
 
 ```sh
+git clone https://github.com/espyal/espyal.git
+git clone https://github.com/espyal/espyal-queries.git   # the security rules
+cd espyal
 npm install
 npm run build
 npm link   # optional: puts `espyal` on PATH
@@ -64,16 +67,19 @@ downloads actions.
 ## Development
 
 ```sh
-npm test          # vitest; includes the ci-sast-pilot corpus when ../ci-sast-pilot exists (ESPYAL_PILOT overrides)
+npm test          # vitest
 npm run lint      # eslint + prettier --check
 npm run build     # tsc -> build/
-node scripts/corpus-bench.mjs ../ci-sast-pilot/benchmarks graphs [CASE-ID ... | --all]   # timings, sizes, flows, DBs
 ```
 
 ## Documentation
 
-Architecture, graph schema, relationship semantics, the Bash frontend, CLI reference, the TaintWire comparison and the roadmap are in the
-separate [espyal-docs](../espyal-docs) repository.
+Read it at [espyal.com](https://espyal.com/intro): installation, CLI and API reference, graph schema, and how to write
+query packs. Its source is in [espyal-docs](https://github.com/espyal/espyal-docs).
+
+## Security
+
+Report vulnerabilities by email to security@espyal.com. See [SECURITY.md](SECURITY.md).
 
 ## License
 
