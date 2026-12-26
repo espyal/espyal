@@ -32,6 +32,12 @@
     },
     "author": "Shriyans Sudhi",
     "license": "MIT",
+    "homepage": "https://espyal.com",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/espyal/espyal.git"
+    },
+    "bugs": "https://github.com/espyal/espyal/issues",
     "engines": {
         "node": ">=22.18.0"
     },
