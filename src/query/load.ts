@@ -3,11 +3,11 @@
 // src/pgq-load.ts (MIT, see THIRD_PARTY_NOTICES.md).
 import { execFile } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { createRequire } from "node:module";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SCHEMA_VERSION } from "../schema.js";
 import { QUERY_API, type EsqRule } from "./api.js";
+import { snapshotDir } from "./snapshot.js";
 import { validateChains, validateRules } from "./validate.js";
 
 // child.ts when run from source (tests), which Node >= 22.18 strips natively.
@@ -31,22 +31,15 @@ export type QueryPack = {
     errors: string[];
 };
 
-const NO_PACK =
-    "no query pack: pass --queries <dir>, set ESPYAL_QUERIES, or install espyal-queries next to espyal (nothing is downloaded)";
+export const NO_PACK = "Pass a query pack with --queries <dir> or ESPYAL_QUERIES";
 
 /**
- * The query pack root to use: `explicit` (`--queries`), else `ESPYAL_QUERIES`, else an `espyal-queries` package
- * resolvable from espyal's own install location (never from the current directory or a scanned repository). With
+ * The query pack root to use: `explicit` (`--queries`), else `ESPYAL_QUERIES`, else the espyal-queries snapshot in
+ * ~/.espyal (which the CLI downloads; this function does not), never the current directory or a scanned repository. With
  * `scanned`, a pack whose real path is inside that repository is refused: an analysed repository never supplies code.
  */
 export function resolvePack(explicit?: string, scanned?: string, env = process.env): string {
-    let root = explicit ?? env.ESPYAL_QUERIES;
-    if (!root)
-        try {
-            root = dirname(createRequire(import.meta.url).resolve("espyal-queries/package.json"));
-        } catch {
-            throw new QueryPackError(NO_PACK);
-        }
+    const root = explicit || env.ESPYAL_QUERIES || snapshotDir();
     if (!existsSync(root) || !statSync(root).isDirectory())
         throw new QueryPackError(`${root}: not a directory. ${NO_PACK}`);
     const real = realpathSync(root);

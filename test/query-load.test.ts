@@ -108,9 +108,7 @@ describe("where packs come from", () => {
     it("uses --queries, then ESPYAL_QUERIES, never the current directory", () => {
         expect(resolvePack(`${PACKS}basic`, undefined, {})).toMatch(/query-packs\/basic$/);
         expect(resolvePack(undefined, undefined, { ESPYAL_QUERIES: `${PACKS}hostile` })).toMatch(/hostile$/);
-        expect(() => resolvePack(undefined, undefined, {})).toThrow(
-            /no query pack: pass --queries <dir>, set ESPYAL_QUERIES, or install espyal-queries next to espyal/
-        );
+        expect(() => resolvePack("/nonexistent/pack", undefined, {})).toThrow(/not a directory.*--queries <dir>/);
     });
 
     it("refuses a pack inside the scanned repository, also through a symlink", () => {

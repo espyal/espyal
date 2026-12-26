@@ -18,7 +18,7 @@ inputs, arguments and environment, and `@actions/core` / `fs` / `process` effect
 of source-cited action summaries models `actions/github-script` (whose inline `script:` is parsed as JavaScript),
 `actions/checkout`, the artifact actions and `actions/cache` at verified versions only; every row a summary adds is
 marked `source: "summary"`, and every other external action stays opaque. Nothing analysed is executed. Security
-rules are not part of the engine: `espyal scan` runs the rules of a query pack you choose (`espyal-queries`) over the
+rules are not part of the engine: `espyal scan` runs the rules of a query pack (by default `espyal-queries`) over the
 graph and prints findings as text, JSON or SARIF 2.1.0.
 
 ## Install
@@ -26,13 +26,13 @@ graph and prints findings as text, JSON or SARIF 2.1.0.
 Requires Node.js 22.18 or later.
 
 ```sh
-git clone https://github.com/espyal/espyal.git
-git clone https://github.com/espyal/espyal-queries.git   # the security rules
-cd espyal
-npm install
-npm run build
-npm link   # optional: puts `espyal` on PATH
+npm install -g @espyal/espyal
 ```
+
+The security rules are a separate repository, [espyal-queries](https://github.com/espyal/espyal-queries). Espyal downloads
+its `main` branch to `~/.espyal/espyal-queries` the first time a command needs rules, and again when `version.txt` on
+`main` is higher than the downloaded one. Without a network the downloaded rules stay in use. To choose the rules
+yourself, pass `--queries <dir>` or set `ESPYAL_QUERIES`: nothing is downloaded then.
 
 ## Usage
 
@@ -44,14 +44,12 @@ espyal graph inspect graph.db <nodeId>                 # one node, its relations
 espyal graph flow graph.db --from <nodeId>              # where a value goes (--to: where it comes from)
 espyal graph flow graph.db --from <a> --to <b> --format json   # paths between, with invocation contexts
 espyal graph export graph.db --format json             # or --format dot; -o <file>
-espyal scan ./repository --queries ../espyal-queries     # findings; --format json|sarif, -o <file>, --db <file>
-espyal graph findings graph.db --queries ../espyal-queries   # the same rules over an existing database
-espyal rules list --queries ../espyal-queries          # the pack's rules (rules explain <id>: one rule)
+espyal scan ./repository                              # findings; --format json|sarif, -o <file>, --db <file>
+espyal graph findings graph.db                         # the same rules over an existing database
+espyal rules list                                      # the pack's rules (rules explain <id>: one rule)
 ```
 
-The query pack comes from `--queries`, else `ESPYAL_QUERIES`, else an `espyal-queries` package installed next to
-espyal. A pack inside the scanned repository is refused, so install espyal and the pack outside the checkout you scan
-(globally, or in a separate tools directory), not as dependencies of that repository.
+A query pack inside the scanned repository is refused, so keep your own pack outside the checkout you scan.
 
 The database is LadybugDB (embedded, openCypher). Every node lives in one `Node` table:
 
@@ -67,6 +65,7 @@ downloads actions.
 ## Development
 
 ```sh
+npm ci            # also builds; run it with `node build/cli.js`
 npm test          # vitest
 npm run lint      # eslint + prettier --check
 npm run build     # tsc -> build/
@@ -79,9 +78,9 @@ query packs. Its source is in [espyal-docs](https://github.com/espyal/espyal-doc
 
 ## Release
 
-1. In one commit on `main`, set the version (`npm version <version> --no-git-tag-version`) and rename "Unreleased" in
-   `CHANGELOG.md` to that version.
-2. Tag the commit and push the tag: `git tag v<version> && git push origin v<version>`.
+1. On `dev`, set the version (`npm version <version> --no-git-tag-version`) and add it to `CHANGELOG.md`.
+2. When CI has passed, fast-forward `main` and tag it:
+   `git push origin dev:main && git tag v<version> && git push origin v<version>`.
 
 `.github/workflows/release.yml` tests and packs the tag, publishes it to npm through
 [trusted publishing](https://docs.npmjs.com/trusted-publishers/) (no token is stored), and creates the GitHub release with

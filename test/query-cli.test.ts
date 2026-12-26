@@ -1,7 +1,7 @@
 // The query commands of the CLI: exit codes, packs, formats and timings. Graph commands without a pack are covered by
 // graph.test.ts; here only that a missing pack never affects them.
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -9,26 +9,23 @@ import { FIXTURES } from "./helpers.js";
 
 const PACK = `${FIXTURES}query-packs/basic`;
 const REPO = `${FIXTURES}query-repos/flow`;
-const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "ESPYAL_QUERIES"));
+const dir = mkdtempSync(join(tmpdir(), "esq-cli-"));
+const env: NodeJS.ProcessEnv = { ...process.env, HOME: dir, USERPROFILE: dir };
+delete env.ESPYAL_QUERIES;
 const cli = (...args: string[]) => {
     const r = spawnSync("npx", ["tsx", "src/cli.ts", ...args], { encoding: "utf8", env });
     return { code: r.status, out: r.stdout, err: r.stderr };
 };
-const dir = mkdtempSync(join(tmpdir(), "esq-cli-"));
 afterAll(() => rmSync(dir, { recursive: true }));
 
 describe("query commands", () => {
-    it("exit 2 without a pack, saying how to provide one; graph commands need none", () => {
-        const hint =
-            /no query pack: pass --queries <dir>, set ESPYAL_QUERIES, or install espyal-queries next to espyal/;
-        for (const args of [
-            ["scan", REPO],
-            ["rules", "list"],
-        ]) {
-            const r = cli(...args);
-            expect(r.code).toBe(2);
-            expect(r.err).toMatch(hint);
-        }
+    it("use the snapshot in ~/.espyal unless a pack is given; graph commands need none", () => {
+        // Newer than any release, so that the test passes with and without a network.
+        const home = join(dir, ".espyal", "espyal-queries");
+        cpSync(PACK, home, { recursive: true });
+        writeFileSync(join(home, "version.txt"), "999.0.0\n");
+        expect(cli("rules", "list").out).toContain(home);
+        expect(cli("rules", "list", "--queries", PACK).out).not.toContain(home);
         const db = join(dir, "g.db");
         expect(cli("graph", "generate", REPO, "-o", db).code).toBe(0);
         expect(cli("graph", "stats", db).code).toBe(0);

@@ -8,7 +8,6 @@ import { GraphDb } from "./store.js";
 
 // One version for --version, Meta.generator and the findings output (query/run.ts reads the same file).
 const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
-    name: string;
     version: string;
 };
 
@@ -29,7 +28,7 @@ const count = (v: string) => {
 const out = (s: string, file?: string) => (file ? writeFileSync(file, s) : process.stdout.write(s));
 
 const program = new Command()
-    .name(pkg.name)
+    .name("espyal")
     .version(pkg.version)
     .description("Graph-based static analysis for CI/CD configuration");
 const graph = program.command("graph").description("Generate and inspect repository graphs");
@@ -51,7 +50,7 @@ graph
             g,
             sources,
             {
-                generator: `${pkg.name} ${pkg.version}`,
+                generator: `espyal ${pkg.version}`,
                 schema: SCHEMA_SOURCE,
                 ...summary,
                 durationMs: Math.round(summary.durationMs),
@@ -242,7 +241,7 @@ const queryOptions = (c: Command) =>
         .option("--format <format>", "text, json or sarif", "text")
         .option(
             "--queries <dir>",
-            "Query pack (default: $ESPYAL_QUERIES, else the espyal-queries package installed next to espyal)"
+            "Query pack (default: $ESPYAL_QUERIES, else ~/.espyal/espyal-queries, downloaded and kept up to date)"
         )
         .option("--rules <selection>", "Comma-separated rule set names and rule ids (default: every rule)")
         .option("-o, --output <file>", "Write to a file instead of stdout")
@@ -251,7 +250,9 @@ const queryOptions = (c: Command) =>
 /** Load the pack and the rules `--rules` selects; an invalid pack exits 2. */
 async function packRules(o: QueryOpts, scanned?: string) {
     const { loadQueryPack, resolvePack, selectRules, QueryPackError } = await import("./query/load.js");
-    const pack = await loadQueryPack(resolvePack(o.queries, scanned));
+    const { updateSnapshot } = await import("./query/snapshot.js");
+    const dir = o.queries || process.env.ESPYAL_QUERIES || (await updateSnapshot());
+    const pack = await loadQueryPack(resolvePack(dir, scanned));
     if (pack.errors.length)
         throw new QueryPackError(
             `query pack ${pack.manifest.name}@${pack.manifest.version} is invalid:\n${pack.errors.map((e) => `    ${e}`).join("\n")}`
@@ -340,7 +341,7 @@ queryOptions(
             const read = performance.now() - t0 - summary.durationMs;
             t["source parsing"] = read + parseMs;
             t["graph construction"] = summary.durationMs - parseMs;
-            const meta = { generator: `${pkg.name} ${pkg.version}`, schema: SCHEMA_SOURCE, ...summary };
+            const meta = { generator: `espyal ${pkg.version}`, schema: SCHEMA_SOURCE, ...summary };
             const t1 = performance.now();
             let db: GraphDb;
             if (o.db) {
@@ -375,7 +376,7 @@ const rules = program.command("rules").description("Inspect a query pack's rules
 rules
     .command("list")
     .description("The pack's name, version, compatibility, rule sets and rules")
-    .option("--queries <dir>", "Query pack (default: $ESPYAL_QUERIES, else espyal-queries next to espyal)")
+    .option("--queries <dir>", "Query pack (default: $ESPYAL_QUERIES, else ~/.espyal/espyal-queries)")
     .option("--json", "Print JSON")
     .action(async (o: { queries?: string; json?: boolean }) => {
         const { pack } = await packRules({ format: "text", queries: o.queries });
@@ -399,7 +400,7 @@ rules
 rules
     .command("explain <id>")
     .description("A rule's metadata and queries")
-    .option("--queries <dir>", "Query pack (default: $ESPYAL_QUERIES, else espyal-queries next to espyal)")
+    .option("--queries <dir>", "Query pack (default: $ESPYAL_QUERIES, else ~/.espyal/espyal-queries)")
     .action(async (id: string, o: { queries?: string }) => {
         const { pack } = await packRules({ format: "text", queries: o.queries });
         const all = pack.rules;
