@@ -77,6 +77,16 @@ npm run build     # tsc -> build/
 Read it at [espyal.com](https://espyal.com/intro): installation, CLI and API reference, graph schema, and how to write
 query packs. Its source is in [espyal-docs](https://github.com/espyal/espyal-docs).
 
+## Release
+
+1. In one commit on `main`, set the version (`npm version <version> --no-git-tag-version`) and rename "Unreleased" in
+   `CHANGELOG.md` to that version.
+2. Tag the commit and push the tag: `git tag v<version> && git push origin v<version>`.
+
+`.github/workflows/release.yml` tests and packs the tag, publishes it to npm through
+[trusted publishing](https://docs.npmjs.com/trusted-publishers/) (no token is stored), and creates the GitHub release with
+the package, its checksum and that version's changelog.
+
 ## Security
 
 Report vulnerabilities by email to security@espyal.com. See [SECURITY.md](SECURITY.md).
