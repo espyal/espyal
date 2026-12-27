@@ -51,6 +51,7 @@ function sarifRule(r: EsqRuleMeta) {
             ...(r.cwe && { cwe: r.cwe }),
             ...(r.taxonomy && { taxonomy: r.taxonomy }),
             ...(r.ruleset && { ruleset: r.ruleset }),
+            ...(r.red && { red: true }),
             ...(r.limitations && { limitations: r.limitations }),
         },
     };

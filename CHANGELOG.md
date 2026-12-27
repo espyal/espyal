@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Rules can declare `red: true`, eligible for Espyal Red. It is in JSON results, SARIF rule properties and
+  `espyal rules list`. It changes no result.
+
 ## 0.3.0
 
 - The package is `@espyal/espyal` on npm. The command is still `espyal`, and so is the tool name in the results.

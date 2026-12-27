@@ -134,6 +134,7 @@ export function validateRules(input: unknown): string[] {
             errors.push(`${at}: 'references' must list at least one source`);
         for (const k of ["cwe", "taxonomy", "limitations", "tags", "ruleset"])
             if (r[k] !== undefined && !strings(r[k])) errors.push(`${at}: '${k}' must be a list of strings`);
+        if (r.red !== undefined && typeof r.red !== "boolean") errors.push(`${at}: 'red' must be true or false`);
         if (r.context !== undefined && typeof r.context !== "string") errors.push(`${at}: 'context' must be a string`);
         if (r.requires !== undefined) {
             const q = r.requires;
@@ -231,6 +232,7 @@ export function ruleMeta(r: EsqRule): EsqRuleMeta {
         ...opt("taxonomy"),
         ...opt("tags"),
         ...opt("ruleset"),
+        ...opt("red"),
         ...opt("after"),
     };
 }

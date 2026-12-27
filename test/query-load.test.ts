@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { GRAPH_SCHEMAS, type EsqRule } from "../src/query/api.js";
 import { loadQueryPack, QueryPackError, readManifest, resolvePack, selectRules } from "../src/query/load.js";
-import { cypherProblem, validateChains, validateRules } from "../src/query/validate.js";
+import { cypherProblem, ruleMeta, validateChains, validateRules } from "../src/query/validate.js";
 import { SCHEMA_VERSION } from "../src/schema.js";
 import { FIXTURES } from "./helpers.js";
 
@@ -185,6 +185,13 @@ describe("validation", () => {
             "MATCH p = (s:Node)-[:FLOWS_TO*1..2]->(e:Node) WHERE ALL(h IN rels(p) WHERE h.idx = 0) RETURN s.id AS id",
         ])
             expect(cypherProblem(ok)).toBeNull();
+    });
+
+    it("takes red as an optional boolean and carries it into the metadata", () => {
+        expect(validateRules([{ ...rule, red: true }])).toEqual([]);
+        expect(validateRules([{ ...rule, red: "yes" }])).toEqual(["x/y: 'red' must be true or false"]);
+        expect(ruleMeta({ ...rule, red: true } as EsqRule)).toMatchObject({ red: true });
+        expect(ruleMeta(rule as EsqRule)).not.toHaveProperty("red");
     });
 
     it("selects rules by rule set and id, running the rules they chain after", () => {

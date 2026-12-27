@@ -239,6 +239,9 @@ export interface EsqRuleBase {
     tags?: string[];
     /** Named rule sets this rule belongs to, selectable with `--rules <set>`. */
     ruleset?: string[];
+    /** Eligible for Espyal Red: a violation can lead to a compromise that reaches others. Independent of `severity` and
+     * `ruleset`; missing means false. */
+    red?: boolean;
     /**
      * Rule chaining: ids of rules that run first. Their unsuppressed findings' primary-location node ids are the
      * Cypher parameter `$flagged` in this rule's selectors (a list, possibly empty); `$flagged` is bound only when

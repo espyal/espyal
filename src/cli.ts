@@ -392,7 +392,7 @@ rules
             `${metas.length} rule(s):`,
             ...metas.map(
                 (r) =>
-                    `  ${r.id}  ${r.kind} ${r.severity}${r.ruleset?.length ? ` [${r.ruleset.join(", ")}]` : ""}  ${r.name}`
+                    `  ${r.id}  ${r.kind} ${r.severity}${r.ruleset?.length ? ` [${r.ruleset.join(", ")}]` : ""}${r.red ? " red" : ""}  ${r.name}`
             ),
         ];
         out(lines.join("\n") + "\n");
