@@ -1180,7 +1180,7 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
             // UA8: hidden files are left out unless include-hidden-files (the v4 line: only from v4.4.0, kept).
             const hidden = u.rm.hiddenFiles === "excluded" && !isTrue(u.arg("include-hidden-files"));
             const known = lines.every((l) => l.base === lines[0].base && l.base !== "unknown" && l.base !== "absolute");
-            const top = lines.length > 1 ? lca(lines.map((l) => l.text!)) : null;
+            const top = known && lines.length > 1 ? lca(lines.map((l) => l.text!)) : null;
             const entries = new Set<string>();
             for (const l of known ? lines : [])
                 for (const o of ops) {

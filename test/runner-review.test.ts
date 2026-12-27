@@ -423,3 +423,18 @@ describe("I9: a truncating tee replaces the file; opaque output is unknown conte
         );
     });
 });
+
+describe("an upload of several paths, one of them not known", () => {
+    it.each(["${{ steps.x.outputs.file }}", "../outside"])("%s: is read without its entries", (path) => {
+        const upload = [
+            "      - uses: actions/upload-artifact@v4",
+            "        with:",
+            "          name: logs",
+            "          path: |",
+            "            out/a.txt",
+            `            ${path}`,
+        ];
+        const { versions } = build({ [WF]: wf(run("echo x > out/a.txt"), upload) });
+        expect(versions("logs")).toHaveLength(1);
+    });
+});
