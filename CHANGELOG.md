@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - Rules can declare `red: true`, eligible for Espyal Red. It is in JSON results, SARIF rule properties and
   `espyal rules list`. It changes no result.
