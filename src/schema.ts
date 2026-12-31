@@ -11,8 +11,10 @@ export const META = "Meta"; // facts about the generation run (duration, counts)
  * scripts (bash AST rows, shell File nodes, Interpolation; Meta.shellParser; CALLS_SCRIPT), 5: runner state (layer
  * "state": RunnerResource, ResourceVersion), 6: JavaScript (javascript AST rows and File nodes; Meta.jsParser; CALLS,
  * IMPORTS), 7: external action summaries (synthetic ActionModel nodes, ExternalReference -REFERS_TO-> ActionModel,
- * CALLS_ACTION resolution props, summary FLOWS_TO between external input and output identities; Meta.actionModels). */
-export const SCHEMA_VERSION = 7;
+ * CALLS_ACTION resolution props, summary FLOWS_TO between external input and output identities; Meta.actionModels),
+ * 8: command semantics (BuildTarget and Hook nodes, synthetic CommandModel nodes; RESOLVES_TO, CONFIGURED_BY; `effects`
+ * and `wrappers` of a ShellCommand). */
+export const SCHEMA_VERSION = 8;
 
 // `end` is a Cypher keyword, hence *Offset (as in TaintWire).
 export const NODE_COLUMNS = {
@@ -63,6 +65,9 @@ export const RELATIONS = [
     "CALLS_WORKFLOW",
     "EXECUTES",
     "CALLS_SCRIPT",
+    // a command to the code a configuration file makes it run, and to that file
+    "RESOLVES_TO",
+    "CONFIGURED_BY",
     "HAS_PERMISSION",
     "HAS_CONDITION",
     // GitHub Actions expressions, resolution and invocation bindings

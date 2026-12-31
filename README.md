@@ -59,7 +59,7 @@ RETURN s.file, s.line, a.name
 ```
 
 Databases record their schema version; one from an older Espyal is refused (regenerate it).
-Generation only reads files. It never executes workflows or scripts (shell code is parsed, never run) and never
+Generation only reads files. It never executes workflows, scripts or development tools (shell code is parsed, never run) and never
 downloads actions.
 
 ## Development

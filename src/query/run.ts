@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { FlowGraph, type FlowPath, type PathEdge, type TraceResult } from "../flow.js";
+import type { CommandLimits } from "../bash/semantics.js";
 import { generate } from "../generate.js";
 import { META, NODE } from "../schema.js";
 import { GraphDb } from "../store.js";
@@ -90,9 +91,12 @@ export type RunOptions = {
 };
 
 /** Build the graph of the repository at `dir` in memory, with its in-memory database (nothing written to disk).
- * Close `db` when done. */
-export async function openRepository(dir: string): Promise<QueryTarget & { db: GraphDb; flow: FlowGraph }> {
-    const { sources, graph, summary } = generate(dir);
+ * Close `db` when done. `limits`: of the commands that configuration files define. */
+export async function openRepository(
+    dir: string,
+    limits: CommandLimits = {}
+): Promise<QueryTarget & { db: GraphDb; flow: FlowGraph }> {
+    const { sources, graph, summary } = generate(dir, limits);
     const db = await GraphDb.memory(graph, sources, { generator: `espyal ${VERSION}`, files: summary.files });
     return { db, flow: FlowGraph.fromGraph(graph) };
 }

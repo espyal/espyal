@@ -14,6 +14,7 @@ export {
     INTERPRETERS,
     shellAnalysis,
     type CommandInfo,
+    type CommandLimits,
     type FreeRead,
     type Reaching,
     type ShellAnalysis,
@@ -22,6 +23,8 @@ export {
 export { FlowGraph, type Boundary, type FlowPath, type TraceOptions, type TraceResult } from "./flow.js";
 export { exportGraph, inspect, stats, toDot } from "./commands.js";
 export { MODELS, resolveAction } from "./actions/registry.js";
+export { COMMAND_MODELS, isCommandConfig } from "./tools/registry.js";
+export type { Effect, Model as CommandModel } from "./tools/types.js";
 export type { ActionModel, ActionResolution } from "./actions/types.js";
 // Query API v1 (types also at `espyal/query`) and the runtime that loads and runs query packs.
 export * from "./query/api.js";

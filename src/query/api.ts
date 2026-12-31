@@ -15,8 +15,8 @@ export type { InputRole, Rel };
 export const QUERY_API = 1;
 
 /** Graph schema versions (`Meta.schemaVersion`) this engine's query API describes. A pack lists the versions its
- * Cypher was written for (`"graphSchema": [7]`); a pack that does not list the engine's version is refused. */
-export const GRAPH_SCHEMAS: readonly number[] = [7];
+ * Cypher was written for (`"graphSchema": [8]`); a pack that does not list the engine's version is refused. */
+export const GRAPH_SCHEMAS: readonly number[] = [8];
 
 /** How bad a violation is if true (TaintWire's scale). A rule property; evidence never changes it. */
 export type Severity = "info" | "low" | "medium" | "high" | "critical";
@@ -35,7 +35,7 @@ export const CERTAINTIES: readonly Certainty[] = ["definite", "conditional", "po
  * depends on a condition, an assumption or incomplete analysis (see the finding's `uncertainty`). */
 export type Status = "confirmed" | "possible";
 
-/** Node types of graph schema 7 (`docs/reference/node-types.md`). Native AST types of the YAML, Bash and JavaScript
+/** Node types of graph schema 8 (`docs/reference/node-types.md`). Native AST types of the YAML, Bash and JavaScript
  * parsers (`Pair`, `CallExpr`, `MemberExpression` …) are also node types: hence the open fallback. */
 export type NodeType =
     | "Repository"
@@ -74,6 +74,9 @@ export type NodeType =
     | "Binary"
     | "Logical"
     | "Grouping"
+    | "BuildTarget"
+    | "Hook"
+    | "CommandModel"
     | "ShellProcess"
     | "ShellFunction"
     | "ShellCommand"

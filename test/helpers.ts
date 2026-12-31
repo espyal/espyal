@@ -149,6 +149,10 @@ export const ALLOWED = [
             ].map((b) => `${a} -> ${b}`)
         ),
     "semantic:ShellParameter -> ast:WordIter",
+    // configured commands: a variable or parameter a tool puts into the command text, and the argument that sets it
+    ...["semantic:ShellParameter", "semantic:EnvironmentEntry"].map((a) => `${a} -> semantic:Interpolation`),
+    "ast:Word -> semantic:EnvironmentEntry",
+    "semantic:FileRead -> semantic:FileWrite", // cp, mv
     "ast:Word -> semantic:ShellParameter",
     "semantic:ShellParameter -> semantic:ShellParameter", // `source f` without arguments: the caller's parameters
     // shell: streams and files

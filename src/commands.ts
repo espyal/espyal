@@ -97,6 +97,14 @@ export async function stats(db: GraphDb, dbPath: string) {
         byCrosses: tally("crosses"),
         bySource: tally("source"),
     };
+    const by = (rows: Record<string, unknown>[], k: string) => {
+        const out: Record<string, number> = {};
+        for (const r of rows) {
+            const v = JSON.parse((r.p as string) ?? "{}")[k];
+            if (v !== undefined) out[String(v)] = (out[String(v)] ?? 0) + 1;
+        }
+        return Object.fromEntries(Object.entries(out).sort());
+    };
     // Shell: inline scripts by effective-shell support, shell files, and what was parsed (an owner CONTAINS a bash root).
     const owners = await db.query(
         `MATCH (n:${NODE}) WHERE (n.type = 'Script' AND n.layer = 'semantic') OR (n.type = 'File' AND n.layer = 'repository' AND n.language = 'bash') RETURN n.id AS id, n.type AS t, n.props AS p`
@@ -125,6 +133,27 @@ export async function stats(db: GraphDb, dbPath: string) {
         astNodes: await count(`MATCH (n:${NODE} {layer: 'ast', language: 'bash'}) RETURN count(n) AS n`),
         interpolations: await count(`MATCH (n:${NODE} {type: 'Interpolation'}) RETURN count(n) AS n`),
     };
+    // Commands whose work a configuration file defines: what they resolve to, by model and certainty.
+    const resolved = await db.query(
+        `MATCH (c:${NODE})-[e:RESOLVES_TO]->(t:${NODE}) RETURN c.id AS id, e.props AS p, t.type AS t, t.props AS tp`
+    );
+    const open = (r: Record<string, unknown>) => r.t === "UnresolvedReference";
+    const commands = {
+        configured: new Set(resolved.map((r) => r.id)).size,
+        targets: resolved.filter((r) => !open(r)).length,
+        byResolution: by(
+            resolved.filter((r) => !open(r)),
+            "resolution"
+        ),
+        unresolved: by(
+            resolved.filter(open).map((r) => ({ p: r.tp })),
+            "reason"
+        ),
+        byModel: by(resolved, "model"),
+        limited: await count(
+            `MATCH (n:${NODE} {layer: 'diagnostic', name: 'COMMAND_ANALYSIS_LIMIT'}) RETURN count(n) AS n`
+        ),
+    };
     // JavaScript (Phase 6): files with an AST (File CONTAINS Program), too large to parse, with syntax errors.
     const jsFiles = await db.query(
         `MATCH (n:${NODE} {layer: 'repository', type: 'File', language: 'javascript'}) RETURN n.props AS p`
@@ -143,14 +172,6 @@ export async function stats(db: GraphDb, dbPath: string) {
     // Runner state (Phase 5): resources by kind, versions by content, symbolic / dropped, records by runner file.
     const states = await db.query(`MATCH (n:${NODE} {layer: 'state'}) RETURN n.type AS t, n.props AS p`);
     const records = await db.query(`MATCH ()-[e:WRITES]->() RETURN e.props AS p`);
-    const by = (rows: Record<string, unknown>[], k: string) => {
-        const out: Record<string, number> = {};
-        for (const r of rows) {
-            const v = JSON.parse((r.p as string) ?? "{}")[k];
-            if (v !== undefined) out[String(v)] = (out[String(v)] ?? 0) + 1;
-        }
-        return Object.fromEntries(Object.entries(out).sort());
-    };
     const resourceRows = states.filter((r) => r.t === "RunnerResource");
     const versionRows = states.filter((r) => r.t === "ResourceVersion");
     const runner = {
@@ -180,6 +201,7 @@ export async function stats(db: GraphDb, dbPath: string) {
         actions,
         flows,
         shell,
+        commands,
         javascript,
         runner,
         diagnostics: (

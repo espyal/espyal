@@ -212,26 +212,45 @@ export function runnerOperations(
         }
         for (const r of a.free) if (!r.certainty && (r.kind ?? "value") === "value") plain.add(r.node);
     }
-    /** Where a program runs: the inline script and the commands that start it (outermost first). `start`: the start
-     * directory of a merged chain (beyond CHAINS, one chain per invoking command: its outer sites are not known). */
-    type Chain = { script: string; sites: string[]; start?: string; merged?: true };
+    /** Where a program runs: the inline script and the commands that start it (outermost first). `start`: the directory
+     * it starts in; `order`: per site, its place among the configured scripts of that command; `possible`: a command
+     * runs it only on a condition, or may not. `merged`: beyond CHAINS, one chain per invoking command (its outer
+     * sites are not known). */
+    type Chain = {
+        script: string;
+        sites: string[];
+        order: number[];
+        start: string;
+        possible?: true;
+        merged?: true;
+    };
     const memo = new Map<string, Chain[]>();
     const active = new Set<string>();
     let cut = false; // a recursive invocation was cut below: the result depends on the entry, not memoised
     const chains = (owner: string): Chain[] => {
-        if (g.node(owner).type === "Script") return [{ script: owner, sites: [] }];
+        if (g.node(owner).type === "Script") {
+            const wd = g.props(owner).workingDirectory as string | null | undefined;
+            return [{ script: owner, sites: [], order: [], start: startDirectory(wd) }];
+        }
         if (memo.has(owner)) return memo.get(owner)!;
         if (active.has(owner)) return ((cut = true), []);
         active.add(owner);
         const outer = cut;
         cut = false;
         const out = new Map<string, Chain>();
-        for (const e of incoming(owner, "CALLS_SCRIPT")) {
+        for (const e of [...incoming(owner, "CALLS_SCRIPT"), ...incoming(owner, "RESOLVES_TO")]) {
             const a = owners.get(e.from);
-            if (!a || JSON.parse(e.props!).mode === "interpreter") continue;
+            const p = JSON.parse(e.props!);
+            // A container has files of its own; an installed hook does not run.
+            if (!a || p.mode === "interpreter" || p.isolated || p.install) continue;
             for (const c of chains(a.owner)) {
-                const chain: Chain = { ...c, sites: [...c.sites, e.from] };
-                if (c.merged) chain.start = c.start === "?" ? "?" : startAt(c.start!, e.from);
+                const chain: Chain = {
+                    ...c,
+                    sites: [...c.sites, e.from],
+                    order: [...c.order, p.order ?? 0],
+                    start: p.dir ?? startAt(c.start, e.from),
+                };
+                if (p.resolution && p.resolution !== "definite") chain.possible = true;
                 out.set(JSON.stringify(chain), chain);
             }
         }
@@ -241,11 +260,12 @@ export function runnerOperations(
             const by = new Map<string, Chain>();
             for (const c of list) {
                 const k = JSON.stringify([c.script, c.sites.at(-1)]);
-                const start = startOf(c);
+                const { start } = c;
                 const m = by.get(k);
                 by.set(k, {
                     script: c.script,
                     sites: c.sites.slice(-1),
+                    order: c.order.slice(-1),
                     merged: true,
                     start: m && m.start !== start ? "?" : start,
                 });
@@ -276,10 +296,6 @@ export function runnerOperations(
         const cur = cwd.at(-1)!;
         return cur.startsWith("/") ? cur : posix.join(d, cur);
     };
-    const startOf = (c: Chain) =>
-        c.merged
-            ? c.start!
-            : c.sites.reduce(startAt, startDirectory(g.props(c.script).workingDirectory as string | null | undefined));
     /** The directory stack where an operation runs: its command's; for a redirect of a compound statement, that of the
      * first command inside it; for a statement with no command (`$(<file)`), that of the command whose word holds it,
      * unless a cd-like command runs between the two (unknown). */
@@ -407,7 +423,7 @@ export function runnerOperations(
                 : home
                   ? { base: "home", text: home }
                   : w
-                    ? resolve(w, cwd, startOf(c), c.sites)
+                    ? resolve(w, cwd, c.start, c.sites)
                     : unknown("path not static");
             raw.push({
                 node,
@@ -417,6 +433,7 @@ export function runnerOperations(
                 order: 0,
                 conditional:
                     !!c.merged ||
+                    !!c.possible ||
                     here.conditional ||
                     after(here.root, at) ||
                     sites.some((s) => s.conditional || after(s.root, ast(s.id))),
@@ -428,11 +445,8 @@ export function runnerOperations(
                 // A merged chain's position is not known: last.
                 key: [
                     ...(c.merged ? [LAST] : []),
-                    ...[...c.sites, node].map((id, i) =>
-                        (i < sites.length ? sites[i].fn : here.fn)
-                            ? LAST
-                            : g.node(id)[i < sites.length ? "endOffset" : "startOffset"]!
-                    ),
+                    ...sites.flatMap((s, i) => [s.fn ? LAST : g.node(s.id).endOffset!, c.order[i]]),
+                    here.fn ? LAST : g.node(node).startOffset!,
                 ],
             });
         }
@@ -446,9 +460,12 @@ export function runnerOperations(
             return {
                 context: contextOf(c.script),
                 sites: [...c.sites, cmd],
-                dir: c.merged ? (c.start === "?" ? "?" : startAt(c.start!, cmd)) : startAt(startOf(c), cmd),
-                conditional: !!c.merged || sites.some((s) => s.conditional || after(s.root, ast(s.id))),
-                key: [...(c.merged ? [LAST] : []), ...sites.map((s) => (s.fn ? LAST : g.node(s.id).endOffset!))],
+                dir: startAt(c.start, cmd),
+                conditional: !!c.merged || !!c.possible || sites.some((s) => s.conditional || after(s.root, ast(s.id))),
+                key: [
+                    ...(c.merged ? [LAST] : []),
+                    ...sites.flatMap((s, i) => [s.fn ? LAST : g.node(s.id).endOffset!, c.order[i] ?? 0]),
+                ],
             };
         });
     };

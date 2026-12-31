@@ -5,7 +5,7 @@ import { basename, extname, join, resolve } from "node:path";
 import { bindScripts } from "./bash/binding.js";
 import { runnerOperations } from "./bash/runner-adapter.js";
 import { ingestShell, LANGUAGE as BASH, SHEBANG, SHELL_EXT, shellDiagnostic, shellFile } from "./bash/frontend.js";
-import type { Program, ShellAnalysis, ShellRoot } from "./bash/semantics.js";
+import type { CommandLimits, Program, ShellAnalysis, ShellRoot } from "./bash/semantics.js";
 import { Graph, locator } from "./graph.js";
 import { dataflow } from "./gha/dataflow.js";
 import { runnerState } from "./gha/runner/state.js";
@@ -18,6 +18,7 @@ import { nodeResolver } from "./javascript/resolve.js";
 import { bindActions } from "./javascript/binding.js";
 import { jsRunnerOperations } from "./javascript/runner-adapter.js";
 import { bindGithubScript, embeddedScripts } from "./javascript/github-script.js";
+import { Repo } from "./tools/types.js";
 import { ingestYaml } from "./yaml/frontend.js";
 
 const SKIP_DIRS = new Set([".git", "node_modules"]);
@@ -59,12 +60,15 @@ export type Summary = { files: number; documents: number; diagnostics: number; d
 
 /** Build the graph of the given sources (already read; paths repository-relative), as one repository named `name`.
  * `paths`: every file of the repository (default: the sources), which scripts may run without it being parsed.
- * `packages`: the repository's package.json files (path -> text), which decide how `.js` files are parsed. */
+ * `packages`: the repository's package.json files (path -> text), which decide how `.js` files are parsed.
+ * `commands`: how to read a configuration file (default: the sources and packages), and the limits of configured
+ * commands. */
 export function buildGraph(
     sources: Source[],
     name: string,
     paths: string[] = sources.map((s) => s.path),
-    packages: ReadonlyMap<string, string> = new Map()
+    packages: ReadonlyMap<string, string> = new Map(),
+    commands: { read?: (path: string) => string | null; limits?: CommandLimits } = {}
 ): {
     graph: Graph;
     summary: Summary;
@@ -73,6 +77,7 @@ export function buildGraph(
     javascript: JsAnalysis;
     node: { programs: Map<string, Program>; operations: Map<string, JsFileOperation[]> };
     parseMs: number;
+    configs: Source[]; // configuration files in the graph that are not among the sources
 } {
     const t0 = performance.now();
     const g = new Graph();
@@ -173,7 +178,20 @@ export function buildGraph(
     const shebangs = new Set(jsSources.filter((s) => NODE_SHEBANG.test(s.text)).map((s) => s.path));
     const programs = processSummaries(g, javascript, shebangs);
     // Inline scripts and shell files are analysed together inside githubActions (pass 4c, before implicit bindings).
-    const shell = githubActions(g, gha, { roots: files, paths: all, programs });
+    const given = new Map(sources.map((s) => [s.path, s.text]));
+    const known = (p: string) => given.get(p) ?? packages.get(p) ?? null;
+    const configuration = new Repo(all, (p) => known(p) ?? commands.read?.(p) ?? null);
+    const shell = githubActions(g, gha, {
+        roots: files,
+        paths: all,
+        programs,
+        commands: { repo: configuration, limits: commands.limits },
+    });
+    // Files the command models put in the graph, for their source text.
+    const configs = [...g.nodes.values()].flatMap((n) => {
+        const text = n.type === "File" && !given.has(n.name!) ? configuration.loaded(n.name!) : null;
+        return text === null ? [] : [{ path: n.name!, text }];
+    });
     dataflow(g);
     bindScripts(
         g,
@@ -204,11 +222,13 @@ export function buildGraph(
         javascript,
         node: { programs, operations },
         parseMs,
+        configs,
     };
 }
 
-/** Read and build every YAML, shell and JavaScript file of the repository at `root`. */
-export function generate(root: string) {
+/** Read and build every YAML, shell and JavaScript file of the repository at `root`, and the configuration files its
+ * commands reach. */
+export function generate(root: string, limits: CommandLimits = {}) {
     const abs = resolve(root);
     const paths = repositoryFiles(abs);
     const sources = discover(abs, paths).map((path) => ({ path, text: readFileSync(join(abs, path), "utf8") }));
@@ -216,5 +236,7 @@ export function generate(root: string) {
     const packages = new Map(
         paths.filter((p) => basename(p) === "package.json").map((p) => [p, readFileSync(join(abs, p), "utf8")])
     );
-    return { sources, ...buildGraph(sources, basename(abs), paths, packages) };
+    const read = (path: string) => readFileSync(join(abs, path), "utf8");
+    const r = buildGraph(sources, basename(abs), paths, packages, { read, limits });
+    return { ...r, sources: [...sources, ...r.configs] };
 }

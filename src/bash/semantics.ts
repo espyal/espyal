@@ -27,10 +27,22 @@ import {
     UnAritOperator as UA,
     UnTestOperator as UT,
 } from "sh-syntax/sync";
-import type { Graph, Loc } from "../graph.js";
+import { locator, type Graph, type Loc } from "../graph.js";
 import type { FlowKind } from "../gha/dataflow.js";
 import { nodeId, type Rel } from "../schema.js";
-import { LANGUAGE, SHELL_EXT, shellDiagnostic, type ShellNode, type ShellResult } from "./frontend.js";
+import { formatOf } from "../tools/config.js";
+import { effectsOf, isPythonTool, resolveCommand } from "../tools/registry.js";
+import { mapper } from "../tools/source.js";
+import type { Effect, Model, Outcome, Repo, Step, Target } from "../tools/types.js";
+import {
+    ingestShell,
+    LANGUAGE,
+    placement,
+    SHELL_EXT,
+    shellDiagnostic,
+    type ShellNode,
+    type ShellResult,
+} from "./frontend.js";
 
 /** Commands whose standard input reaches their standard output (`transform`, possible). Everything else that is not a
  * builtin or function is opaque: its arguments and input end there, its output has no inflow. The encoders and dumps
@@ -39,6 +51,24 @@ import { LANGUAGE, SHELL_EXT, shellDiagnostic, type ShellNode, type ShellResult 
 export const FILTERS = new Set(
     "cat tee tr head tail cut sort uniq grep sed awk jq base64 base32 basenc xxd rev od hexdump uuencode".split(" ")
 );
+/** Filters that read the files named after their options (POSIX utilities, GNU coreutils, grep, sed, gawk and jq
+ * manuals): options whose value is the next word, and how many operands come before the files, or (`script`) the
+ * options that replace them. */
+const FILE_FILTERS: Record<string, { valued: string; before?: number; script?: string }> = {
+    head: { valued: "-n -c --lines --bytes" },
+    tail: { valued: "-n -c -s --lines --bytes --pid --sleep-interval" },
+    sort: { valued: "-k -t -o -S -T --key --field-separator --output --buffer-size --parallel" },
+    cut: { valued: "-b -c -d -f --bytes --characters --delimiter --fields --output-delimiter" },
+    base64: { valued: "-w --wrap" },
+    grep: {
+        valued: "-e -f -m -A -B -C --regexp --file --max-count --include --exclude --exclude-dir --color",
+        before: 1,
+        script: "-e -f --regexp --file",
+    },
+    sed: { valued: "-e -f -l --expression --file --line-length", before: 1, script: "-e -f --expression --file" },
+    awk: { valued: "-F -v -f --field-separator --assign --file", before: 1, script: "-f --file" },
+    jq: { valued: "-f --from-file --indent -L", before: 1, script: "-f --from-file" },
+};
 /** Programs that run code of another language: their arguments end as `unsupported-language`, except `node` /
  * `nodejs` running a parsed JavaScript file (bound as a program, see Program). */
 /** Node.js options whose value is the next word when not written `--opt=value` (cli.md, v24). */
@@ -125,6 +155,10 @@ const LANGUAGES: Record<string, string> = {
 };
 const LOOP_LIMIT = 16; // iterations of one loop's fixed point
 const PASS_LIMIT = 8; // passes until function and script summaries are stable
+/** Defaults of the command limits: how deep configured scripts may call each other, and how many are analysed. */
+export const COMMAND_DEPTH = 16;
+export const COMMAND_TARGETS = 2000;
+export type CommandLimits = { maxCommandDepth?: number; maxCommandTargets?: number };
 const NAME = /^[A-Za-z_]\w*$/;
 const POSITIONAL = /^(\d+|[@*#])$/;
 const SPECIAL = new Set(["?", "$", "!", "-"]);
@@ -183,11 +217,12 @@ export type CommandInfo = {
     evaluates: boolean; // eval, trap, alias, `bash -c`, a shell reading code from stdin
     cwd: string[] | "unknown"; // directory stack relative to the start ("."), from static cd / pushd / popd
     env: Record<string, Reaching>; // exported variables (and command-local assignments) at the command
+    effects: Effect[]; // what it does besides printing, as far as a command model knows
 };
 /** The result of analysing one shell root, as plain data for later stages. */
 export type ShellAnalysis = {
     root: string; // bash AST root
-    owner: string; // Script (inline) or repository File
+    owner: string; // Script (inline), repository File, or BuildTarget / Hook (a configured script)
     file: string;
     process: string; // the script ShellProcess
     free: FreeRead[];
@@ -196,7 +231,13 @@ export type ShellAnalysis = {
     final: Record<string, Reaching>; // reaching definitions at the end of the script (for `source`)
     exported: string[]; // exported at the end of the script
 };
-export type ShellRoot = { owner: string; file: string; result: ShellResult };
+/** `target`: a configured script, with its computed parts; `isolated`: it runs in a container. */
+export type ShellRoot = {
+    owner: string;
+    file: string;
+    result: ShellResult;
+    target?: { depth: number; isolated: boolean; holes: { id: string; name: string; from: "env" | "param" }[] };
+};
 /**
  * A program of another language that a command may run, as the shell binds it (Phase 6: a parsed JavaScript module and
  * the modules it imports locally; filled by src/javascript/node-models.ts). Node ids by what receives them: `argv` by
@@ -311,11 +352,15 @@ type Summary = {
 type World = {
     paths: Set<string>;
     programs: ReadonlyMap<string, Program>;
-    files: Map<string, { root: string; shifts: boolean }>;
+    files: Map<string, { root: string; shifts: boolean }>; // by path; a configured script by its node id
     fns: Map<string, Fn>;
     starts: Map<string, string[]>;
     modes: Map<string, string[]>;
     sourced: Map<string, string[]>;
+    repo: Repo | null;
+    /** Parse a configured script on first use: its node, or why it is not analysed (a limit). */
+    load: (t: Target, depth: number, isolated: boolean) => { id: string } | { limit: string };
+    limited: Map<string, string>; // commands whose targets a limit cut: the limit
 };
 type Mode = "execute" | "source" | "interpreter";
 type Invocation = { path: string; mode: Mode; start: string };
@@ -347,7 +392,8 @@ export function shellAnalysis(
     g: Graph,
     roots: ShellRoot[],
     paths: Iterable<string> = [],
-    programs: ReadonlyMap<string, Program> = new Map()
+    programs: ReadonlyMap<string, Program> = new Map(),
+    commands: { repo: Repo; limits?: CommandLimits } | null = null
 ): ShellAnalysis[] {
     const interpolated = new Set<string>();
     for (const n of g.nodes.values())
@@ -365,9 +411,13 @@ export function shellAnalysis(
         starts: new Map(),
         modes: new Map(),
         sourced: new Map(),
+        repo: commands?.repo ?? null,
+        load,
+        limited: new Map(),
     };
     const all = parsed.map((r) => analyse(g, r, interpolated, world));
     const index = new Map(parsed.map((r, i) => [r.result.root!, i]));
+    const targets = new Map<string, Target>();
     // The latest invocations of each root (this pass's once it has run, else the previous pass's), and what they give:
     // the start directories and modes of each file, the files each root sources.
     const calls: Invocation[][] = all.map(() => []);
@@ -405,6 +455,7 @@ export function shellAnalysis(
         const before = { starts: world.starts, modes: world.modes, sourced: world.sourced };
         const cur = new Map(prev);
         const res: ReturnType<(typeof all)[number]["run"]>[] = [];
+        let known = all.length;
         const done = new Set<number>();
         while (queue.length) {
             const i = queue.shift()!;
@@ -415,29 +466,163 @@ export function shellAnalysis(
             calls[i] = res[i].calls;
             Object.assign(world, derive());
             if (callersFirst) queue.unshift(...callees(i).filter((j) => !done.has(j)));
+            // Configured scripts first reached by this root.
+            for (; known < all.length; known++) queue.push(known);
         }
         const sums = new Map(res.flatMap((x) => [...x.summaries]));
         const { starts } = world;
-        const state = (s: Map<string, Summary>, w: Omit<World, "paths" | "files" | "fns" | "programs">) =>
+        const state = (s: Map<string, Summary>, w: Pick<World, "starts" | "modes" | "sourced">) =>
             JSON.stringify([[...s], [...w.starts], [...w.modes], [...w.sourced]]);
         const same = state(sums, world) === state(prev, before);
         if (same || pass >= PASS_LIMIT) {
             // On the bound: the roots whose own summaries or start directories still changed.
             const moved = (x: (typeof res)[number]) =>
                 [...x.summaries].some(([k, v]) => JSON.stringify(v) !== JSON.stringify(prev.get(k))) ||
-                JSON.stringify(starts.get(x.api.file)) !== JSON.stringify(before.starts.get(x.api.file));
+                JSON.stringify(starts.get(keyOf(x.api))) !== JSON.stringify(before.starts.get(keyOf(x.api)));
             res.forEach((x, i) => all[i].commitNodes(x, !same && moved(x)));
+            const cyclic = cycles();
             // Edges last: a binding may point into another root's nodes. On the bound only, a binding made from a
             // summary that changed again may name a node that no longer exists: dropped (the root has a diagnostic).
             for (const x of res)
                 for (const e of x.edges.values())
                     if (same || (g.nodes.has(e.from) && g.nodes.has(e.to)))
-                        g.addEdge(e.rel, e.from, e.to, { key: e.key, props: e.props });
+                        g.addEdge(e.rel, e.from, e.to, {
+                            key: e.key,
+                            props:
+                                e.rel === "RESOLVES_TO" && cyclic(x.api.root, e.to)
+                                    ? { ...e.props, cyclic: true }
+                                    : e.props,
+                        });
+            for (const [id, t] of targets)
+                for (const [i, k] of (t.needs ?? []).entries()) {
+                    const to = targetId({ ...t, key: k });
+                    if (targets.has(to)) g.addEdge("DEPENDS_ON", id, to, { idx: i });
+                }
+            for (const [id, message] of world.limited) {
+                const a = g.nodes.get(id);
+                if (a) shellDiagnostic(g, a.file!, id, locOf(a), "COMMAND_ANALYSIS_LIMIT", message, "warning");
+            }
             return res.map((x) => x.api);
         }
         prev = sums;
     }
+
+    /** Whether a call from the root to the configured script `to` closes a cycle: `to` reaches the root again. */
+    function cycles() {
+        const reach = new Map<number, Set<number>>();
+        const from = (i: number) => {
+            let seen = reach.get(i);
+            if (!seen) {
+                reach.set(i, (seen = new Set([i])));
+                for (const j of seen) callees(j).forEach((k) => seen!.add(k));
+            }
+            return seen;
+        };
+        return (root: string, to: string) => {
+            const t = world.files.get(to);
+            return !!t && from(index.get(t.root)!).has(index.get(root)!);
+        };
+    }
+    function load(t: Target, depth: number, isolated: boolean): { id: string } | { limit: string } {
+        const id = targetId(t);
+        if (targets.has(id)) return { id };
+        const maxDepth = commands?.limits?.maxCommandDepth ?? COMMAND_DEPTH;
+        const maxTargets = commands?.limits?.maxCommandTargets ?? COMMAND_TARGETS;
+        if (depth > maxDepth)
+            return { limit: `Configured commands nest deeper than ${maxDepth}: ${t.name} is not analysed` };
+        if (targets.size >= maxTargets)
+            return { limit: `More than ${maxTargets} configured commands: ${t.name} is not analysed` };
+        targets.set(id, t);
+        const text = commands!.repo.text(t.file)!;
+        const loc = locator(text);
+        const file = configFile(g, t.file, text);
+        const whole = loc(t.start, t.end);
+        g.addNode({
+            id,
+            layer: "semantic",
+            language: "config",
+            type: t.type,
+            file: t.file,
+            loc: whole,
+            name: t.name,
+            props: { ...t.props, dir: t.dir, reason: t.reason, isolated: isolated || undefined },
+        });
+        g.addEdge("DERIVED_FROM", id, file);
+        if (t.external) {
+            const x = nodeId("ExternalReference", "config", t.external.name, JSON.stringify(t.external.props));
+            if (!g.nodes.has(x))
+                g.addNode({
+                    id: x,
+                    layer: "reference",
+                    language: "config",
+                    type: "ExternalReference",
+                    file: null,
+                    name: t.external.name,
+                    props: t.external.props,
+                });
+            g.addEdge("REFERS_TO", id, x);
+        }
+        if (!t.code?.text.trim()) return { id };
+        const result = ingestShell(g, {
+            file: t.file,
+            text: t.code.text,
+            dialect: t.dialect,
+            rootKey: id,
+            owner: id,
+            map: mapper(t.code, loc, whole),
+        });
+        if (!result.root) return { id };
+        const holes = t.code.holes.flatMap((h, i) => {
+            const at = placement(result.nodes, h.start, h.end);
+            if (!at) return [];
+            const n = g.addNode({
+                id: nodeId("Interpolation", LANGUAGE, at.node.id, i),
+                layer: "semantic",
+                language: LANGUAGE,
+                type: "Interpolation",
+                file: t.file,
+                loc: locOf(g.node(at.node.id)),
+                props: {
+                    variable: h.name?.replace(/^\{\{|\}\}$/g, "") ?? undefined,
+                    quoting: at.quoting,
+                    context: at.context,
+                    breakout: at.breakout,
+                    precision: g.props(at.node.id).precision,
+                },
+            });
+            g.addEdge("DERIVED_FROM", n, at.node.id);
+            interpolated.add(at.node.id);
+            return h.name && h.from ? [{ id: n, name: h.name, from: h.from }] : [];
+        });
+        const root: ShellRoot = { owner: id, file: t.file, result, target: { depth, isolated, holes } };
+        world.files.set(id, { root: result.root, shifts: false });
+        parsed.push(root);
+        index.set(result.root, all.length);
+        calls.push([]);
+        all.push(analyse(g, root, interpolated, world));
+        return { id };
+    }
 }
+const targetId = (t: Target) => nodeId(t.type, "config", t.file, t.key, t.dir);
+/** A configuration file's File node, added when nothing else put it in the graph. */
+function configFile(g: Graph, path: string, text: string): string {
+    const id = nodeId("File", path);
+    if (g.nodes.has(id)) return id;
+    g.addNode({
+        id,
+        layer: "repository",
+        language: formatOf(path),
+        type: "File",
+        file: path,
+        loc: locator(text)(0, text.length),
+        name: path,
+    });
+    const repo = nodeId("Repository", "repository");
+    if (g.nodes.has(repo)) g.addEdge("CONTAINS", repo, id, { idx: g.out(repo, "CONTAINS").length });
+    return id;
+}
+/** What `World.files`, `starts` and `modes` know a root by: its path, or the node of a configured script. */
+const keyOf = (r: { owner: string; file: string }) => (/^(BuildTarget|Hook)_/.test(r.owner) ? r.owner : r.file);
 
 function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World) {
     const all = r.result.nodes;
@@ -483,7 +668,7 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
     const cmdId = (n: ShellNode) => nodeId("ShellCommand", LANGUAGE, n.id, "");
     // A shell file, or an inline script: its working directory (relative to the workspace = the repository root; "?"
     // when computed or absolute) and, in a composite action, the action's directory ($GITHUB_ACTION_PATH).
-    const self = g.node(r.owner).type === "File" ? world.files.get(r.file)! : null;
+    const self = g.node(r.owner).type === "Script" ? null : world.files.get(keyOf(r))!;
     const wd = self ? null : (g.props(r.owner).workingDirectory as string | null | undefined);
     const start = startDirectory(wd);
     const actionDir = !self && /(^|\/)action\.ya?ml$/.test(r.file) ? posix.dirname(r.file) : null;
@@ -580,7 +765,7 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
         const script: Body = { fn: null, owner: procId, ast: root };
         const calls: Invocation[] = [];
         const scriptParams = new Set<string>();
-        const starts = self ? (world.starts.get(r.file) ?? []) : [start];
+        const starts = self ? (world.starts.get(keyOf(r)) ?? []) : [start];
         // Functions of the files this root sources (anywhere: flow-insensitive), callable like its own.
         const sourcedFns = new Map<string, string[]>();
         for (const p of world.sourced.get(root.id) ?? [])
@@ -718,9 +903,22 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
                 if (e.rel === "SCOPES" && e.to === step && g.node(e.from).type === "EnvVar")
                     s.exported.add(g.node(e.from).name!);
         }
+        // A configured script's computed parts: a variable of its environment, or a parameter the tool gives it.
+        for (const h of r.target?.holes ?? [])
+            if (h.from === "param") flow(param(h.name, c), h.id, { kind: "interpolate", via: "REACHES" });
+            else
+                free.set(`${h.id}\0`, {
+                    name: h.name,
+                    node: h.id,
+                    site: null,
+                    process: procId,
+                    command: null,
+                    kind: "interpolate",
+                });
         stmts(kids(root, "stmts"), s, c);
         const end = c.ret.s ? St.merge(c.ret.s, s) : s;
         sem("ShellProcess", root, "script", { ...flags });
+        if (r.target) edge("EXECUTES", r.owner, procId);
         if (self) file(end);
 
         const api: ShellAnalysis = {
@@ -768,11 +966,12 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
             });
             // A file executed (or run by no analysed command) inherits an environment; a sourced one reads its
             // caller's variables. Runner variables come from the runner either way.
-            const modes = world.modes.get(r.file) ?? [];
+            const modes = world.modes.get(keyOf(r)) ?? [];
             const env = !modes.length || modes.includes("execute");
             for (const f of free.values()) {
                 const from: [string, string][] = [];
-                if (RUNNER_VARIABLES.has(f.name)) from.push([runner(f.name), "RUNNER"]);
+                // A container has only the variables given to it.
+                if (RUNNER_VARIABLES.has(f.name) && !r.target?.isolated) from.push([runner(f.name), "RUNNER"]);
                 if (!isFixedRunnerVariable(f.name)) {
                     if (env) from.push([entry("EnvironmentEntry", f.name), "INHERITS"]);
                     if (modes.includes("source")) from.push([entry("ImplicitInput", f.name), "REACHES"]);
@@ -807,8 +1006,9 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
         }
         function param(index: string, c: Ctx) {
             const b = index === "0" || SPECIAL.has(index) ? script : c.body;
-            const id = sem("ShellParameter", b.ast, index, { index }, `$${index}`);
-            edge("DECLARES", b.owner, id, undefined, `$${index}`);
+            const name = index.startsWith("{{") ? index : `$${index}`;
+            const id = sem("ShellParameter", b.ast, index, { index }, name);
+            edge("DECLARES", b.owner, id, undefined, name);
             (b.fn ? fnUse.get(b.fn.id)!.params : scriptParams).add(index);
             return id;
         }
@@ -1404,6 +1604,8 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
             evaluates?: true;
             code?: string; // what an interpreter runs instead of a file operand (node: inline code, stdin, --test …)
             preload?: string[]; // node --require / --import modules, loaded before the script (not bound)
+            effects?: Effect[];
+            wrappers?: string[]; // programs that run this command (`npx eslint`: npx)
             viaBuiltin?: true; // run through the `builtin` wrapper (a builtin of bash only: the effect model needs it)
         };
         function classify(words: (string | null)[]): Classified {
@@ -1522,6 +1724,8 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
                     code: k.code,
                     preload: k.preload,
                     viaBuiltin: k.viaBuiltin,
+                    effects: k.effects?.length ? k.effects : undefined,
+                    wrappers: k.wrappers?.length ? k.wrappers : undefined,
                     cwd,
                 },
                 k.name ?? undefined
@@ -1540,6 +1744,7 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
                 evaluates: !!k.evaluates,
                 cwd: s.cwd,
                 env: Object.fromEntries(exported.map((x) => [x, reaching(env, x)])),
+                effects: k.effects ?? [],
             });
             return id;
         }
@@ -1561,7 +1766,13 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
             const local = kids(n, "assigns").flatMap((a) => assign(a, s, c, env) ?? []);
             const words = args.map(text);
             // `$GITHUB_WORKSPACE/…` / `$GITHUB_ACTION_PATH/…`: a path the runner fixes, kept as text to resolve.
-            const k = classify(words.map((w, i) => w ?? anchored(args[i], s)));
+            const exp = new Set([...s.exported, ...local.map((l) => l.name)]);
+            const { k, tool } = semantics(
+                words.map((w, i) => w ?? anchored(args[i], s)),
+                args,
+                s,
+                exp
+            );
             const rest = args.slice(k.at + 1);
             const restText = words.slice(k.at + 1);
             info(
@@ -1584,8 +1795,8 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
             let captured = false;
             const used = new Set<ShellNode>(); // arguments whose value has another destination than the command
             const name = k.kind === "dynamic" ? null : k.name;
-            const exp = new Set([...s.exported, ...local.map((l) => l.name)]);
             let bound = false;
+            if (tool) bound = configured(tool, n, args, env, s, c, [out, inp, toOut, fromIn], used, exp);
             if (k.kind === "function") {
                 // One of several definitions runs: each binds on its own copy of the state, merged after.
                 const after = (byName.get(name!) ?? sourcedFns.get(name!)!.map((id) => world.fns.get(id)!)).map(
@@ -1603,7 +1814,8 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
                 );
                 s.replace(after.reduce((a, b) => St.merge(a, b)));
                 rest.forEach((w) => used.add(w));
-            } else if (k.op !== undefined) bound = invoke(k, n, args, env, s, c, [out, inp, toOut, fromIn], used, exp);
+            } else if (k.op !== undefined)
+                bound = invoke(k, n, args, env, s, c, [out, inp, toOut, fromIn], used, exp) || bound;
             else if (name === "echo" || name === "printf") {
                 let i = 0;
                 if (name === "echo") while (i < rest.length && /^-[neE]+$/.test(restText[i] ?? "")) i++;
@@ -1700,6 +1912,56 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
                     if (name === "cat") flow(f, out.get(), { kind: "value", via: "STDOUT" });
                     else if (fromIn(false)) flow(inp.get(), f, { kind: "value", via: "STDOUT" });
                 });
+            }
+            // Files a program reads or writes by a static name: a download saved by curl or wget, cp and mv, and the file
+            // operands of the filters.
+            const operand = (w: ShellNode, type: "FileRead" | "FileWrite", path: string) => {
+                const f = sem(type, w, "", type === "FileRead" ? { path } : { path, append: false, fd: "1" });
+                edge("DECLARES", id, f, undefined, "operand");
+                return f;
+            };
+            const external = k.kind === "external" ? name! : "";
+            if (external === "curl" || external === "wget") {
+                const [short, long] = external === "curl" ? ["o", "--output"] : ["O", "--output-document"];
+                rest.forEach((w, i) => {
+                    const p = restText[i];
+                    const flag = i ? restText[i - 1] : null;
+                    if (!p || p === "-" || !flag || !(flag === long || new RegExp(`^-[a-zA-Z]*${short}$`).test(flag)))
+                        return;
+                    flow(out.get(), operand(w, "FileWrite", p), { kind: "value", via: "STDOUT" });
+                });
+            } else if ((external === "cp" || external === "mv") && !restText.includes(null)) {
+                const files = rest.filter((_, i) => !restText[i]!.startsWith("-"));
+                const [from, to] = files.map((w) => text(w)!);
+                // shortcut: one file to one name; directories and several sources when a finding needs them
+                const one = files.length === 2 && !restText.some((t) => /^(-[a-zA-Z]*[rRat]|--)/.test(t!));
+                if (one && !to.endsWith("/") && to !== "." && to !== "..")
+                    flow(operand(files[0], "FileRead", from), operand(files[1], "FileWrite", to), {
+                        kind: "value",
+                        via: "ARGUMENT",
+                    });
+            } else if (Object.hasOwn(FILE_FILTERS, external)) {
+                const { valued, before = 0, script = "" } = FILE_FILTERS[external];
+                const has = (l: string, t: string | null) => !!t && l.split(" ").includes(t);
+                let skip = restText.some((t) => has(script, t)) ? 0 : before;
+                // Not a stream of the files' text: edited in place, names or counts only, jq's --arg values.
+                const other = restText.some((t) =>
+                    /^(-i|--in-place|--(raw)?(arg|slurpfile|rawfile|args)|-n$)/.test(t ?? "")
+                );
+                const quiet =
+                    external === "grep" &&
+                    restText.some((t) => /^(-[a-zA-Z]*[qclL]|--(quiet|count|files))/.test(t ?? ""));
+                if (!(other && ["sed", "jq"].includes(external)) && !quiet)
+                    rest.forEach((w, i) => {
+                        const t = restText[i];
+                        if (t?.startsWith("-") || (i && has(valued, restText[i - 1])) || skip-- > 0) return;
+                        if (t && !(external === "awk" && t.includes("=")))
+                            flow(operand(w, "FileRead", t), out.get(), {
+                                kind: "transform",
+                                certainty: "possible",
+                                via: "FILTER",
+                            });
+                    });
             }
             // `docker login` stores the credential it is given (--password-stdin, -p/--password) in the client's own
             // file, base64 of user:password (docker login reference, "Credential stores": $HOME/.docker/config.json
@@ -1988,6 +2250,180 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
             if (after.length) s.replace(after.reduce((a, b) => St.merge(a, b)));
             return bound;
         }
+        /** The directories a command may run in, relative to the workspace ("?": unknown). */
+        function directories(s: St): string[] {
+            const cur = s.cwd === "unknown" ? null : s.cwd.at(-1)!;
+            return cur === null || !starts.length
+                ? ["?"]
+                : starts.map((d) => (d === "?" ? d : cur.startsWith("/") ? cur : posix.join(d, cur)));
+        }
+
+        // ---- command semantics (src/tools) ----
+        /** The static start of a computed word that gives a named value (`TAG=$X`, `--tag=$X`), its rest as "\0". */
+        function named(w: ShellNode): string | null {
+            const parts = kids(w, "parts").flatMap((p) => (p.type === "DblQuoted" ? kids(p, "parts") : [p]));
+            const first =
+                parts[0]?.type === "Lit" || parts[0]?.type === "SglQuoted" ? String(parts[0].native.value) : "";
+            // A placeholder of an expression inside the literal is computed text too.
+            const m = /^(--?[\w-]+(=\w+)?=|[A-Za-z_][\w.-]*[:?+]?=)/.exec(first);
+            return m ? `${m[0]}\0` : null;
+        }
+        type Tool = { model: Model; outcomes: Outcome[]; first: number };
+        /** What a command line is, with the wrappers and tools a command model knows: the command that really runs, its
+         * effects, and what the repository's configuration makes it run. */
+        function semantics(words: (string | null)[], args: ShellNode[], s: St, exp: Set<string>) {
+            let k = classify(words);
+            let tool: Tool | undefined;
+            let kept: Classified | undefined; // `xargs cmd`: xargs reads the input, so it stays the command
+            const effects = new Set<Effect>();
+            const wrappers: string[] = [];
+            const repo = world.repo;
+            for (let i = 0; repo && i < 8; i++) {
+                let name = k.name;
+                let first = k.at + 1;
+                if (!name || !["external", "script", "interpreter"].includes(k.kind)) break;
+                if (k.kind === "script" && !/(^|\/)(gradlew|mvnw)$|node_modules\/\.bin\//.test(name)) break;
+                if (/^(python|pypy)[\d.]*$/.test(posix.basename(name))) {
+                    const arg = words[first] === "-m" ? words[first + 1] : null;
+                    const module = arg === "build" ? "pyproject-build" : arg;
+                    if (!module || !isPythonTool(module)) break;
+                    name = module;
+                    first += 2;
+                }
+                const line = words.slice(first).map((w, j) => w ?? named(args[first + j]));
+                const found = directories(s).flatMap(
+                    (cwd) =>
+                        resolveCommand({
+                            name: name!,
+                            args: line,
+                            cwd: cwd.startsWith("/") ? "?" : cwd,
+                            env: exp,
+                            repo,
+                        }) ?? []
+                );
+                if (!found.length) break;
+                found.forEach((f) => f.outcome.effects?.forEach((e) => effects.add(e)));
+                tool = { model: found[0].model, outcomes: found.map((f) => f.outcome), first };
+                // `deno task`, `bun run`: the word after is a subcommand, not a file.
+                if (k.kind === "interpreter" && ["deno", "bun"].includes(name))
+                    k = { kind: "external", name, at: k.at };
+                const exec = found[0].outcome.exec;
+                if (exec === undefined || words[first + exec] == null) break;
+                const from = first + exec;
+                const inner = classifyWord(words.slice(from));
+                if (name === "xargs") kept ??= k;
+                else wrappers.push(name);
+                // A child process: none of this shell's functions or builtins.
+                k = {
+                    ...inner,
+                    kind: inner.kind === "function" ? "external" : inner.kind,
+                    at: inner.at + from,
+                    op: inner.op === undefined ? undefined : inner.op + from,
+                };
+            }
+            if (kept) k = kept;
+            if (k.name) for (const e of effectsOf(k.name, words.slice(k.at + 1))) effects.add(e);
+            return { k: { ...k, effects: [...effects].sort(), wrappers }, tool };
+        }
+        /** The configured scripts a command runs: RESOLVES_TO each (or an UnresolvedReference), CONFIGURED_BY the files
+         * that decide it, and a binding at this site as for a script file. */
+        function configured(
+            tool: Tool,
+            n: ShellNode,
+            args: ShellNode[],
+            env: St,
+            s: St,
+            c: Ctx,
+            io: [Lazy, Lazy, () => unknown, (weak: boolean) => boolean],
+            used: Set<ShellNode>,
+            exp: Set<string>
+        ): boolean {
+            const site = cmdId(n);
+            const model = nodeId("CommandModel", tool.model.name);
+            if (!g.nodes.has(model))
+                nodes.set(model, {
+                    id: model,
+                    layer: "synthetic",
+                    language: null,
+                    type: "CommandModel",
+                    file: null,
+                    name: tool.model.name,
+                    props: { documentation: tool.model.docs },
+                });
+            edge("REFERS_TO", site, model);
+            for (const f of new Set(tool.outcomes.flatMap((o) => o.configs ?? [])))
+                if (world.repo!.text(f) !== null) edge("CONFIGURED_BY", site, configFile(g, f, world.repo!.text(f)!));
+            let bound = false;
+            // Several start directories: which one holds is not known here.
+            const several = tool.outcomes.length > 1;
+            tool.outcomes.forEach((o) => o.steps?.forEach((step, order) => run(step, order)));
+            return bound;
+
+            function run(step: Step, order: number) {
+                const resolution = several ? "possible" : (step.resolution ?? "definite");
+                const props = {
+                    order,
+                    resolution,
+                    reason: step.reason ?? (several ? "started from several directories" : undefined),
+                    model: tool.model.name,
+                    isolated: step.isolated ? true : undefined,
+                    install: step.install,
+                    workspace: "assumed-checkout",
+                };
+                const loaded = step.target && world.load(step.target, (r.target?.depth ?? 0) + 1, !!step.isolated);
+                if (!loaded || "limit" in loaded) {
+                    if (loaded) world.limited.set(site, loaded.limit);
+                    const u = step.unresolved ?? {
+                        name: step.target?.name ?? tool.model.name,
+                        reason: "limit reached",
+                    };
+                    const id = sem(
+                        "UnresolvedReference",
+                        n,
+                        `command\0${u.name}\0${u.reason}`,
+                        { kind: "command", reason: u.reason, config: "file" in u ? u.file : undefined },
+                        u.name
+                    );
+                    nodes.get(id)!.layer = "reference";
+                    return edge("RESOLVES_TO", site, id, props);
+                }
+                edge("RESOLVES_TO", site, loaded.id, { ...props, dir: step.target!.dir });
+                const t = world.files.get(loaded.id);
+                if (!t || step.install) return;
+                calls.push({ path: loaded.id, mode: "execute", start: step.target!.dir });
+                const sum = sumOf(t.root);
+                const inputs = step.inputs ?? [];
+                const given = new Set(inputs.map((x) => x.name));
+                const callee: Callee = {
+                    sum: sum && {
+                        ...sum,
+                        params: sum.params.filter((p) => !p.startsWith("{{")),
+                        implicit: sum.implicit.filter((x) => !given.has(x) && (step.isolated?.includes(x) ?? true)),
+                    },
+                    at: t.root,
+                    shifts: t.shifts,
+                    mode: "execute",
+                };
+                const weak = resolution !== "definite" && !unsure.has(site);
+                if (weak) unsure.add(site);
+                const rest = (step.args ?? []).map((i) => args[tool.first + i]);
+                for (const w of bind(callee, n, rest, env, s.copy(), c, ...io, exp)) used.add(w);
+                for (const x of inputs) {
+                    const w = args[tool.first + x.arg];
+                    const param = x.name.startsWith("{{");
+                    if (!(param ? sum?.params : sum?.implicit)?.includes(x.name) || !expr(w, s, c, true)) continue;
+                    used.add(w);
+                    flow(w.id, nodeId(param ? "ShellParameter" : "EnvironmentEntry", LANGUAGE, t.root, x.name), {
+                        kind: param ? "value" : "interpolate",
+                        via: "ARGUMENT",
+                        call: "enter",
+                        site,
+                    });
+                }
+                if (weak) unsure.delete(site);
+                bound = true;
+            }
+        }
         /** The repository paths a script path may name from here (one per start directory), or why none. */
         function locate(
             path: string | null,
@@ -1995,10 +2431,7 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
             direct: boolean
         ): { start: string; path?: string; reason?: string }[] {
             const cur = s.cwd === "unknown" ? null : s.cwd.at(-1)!;
-            const heres =
-                cur === null || !starts.length
-                    ? ["?"]
-                    : starts.map((d) => (d === "?" ? d : cur.startsWith("/") ? cur : posix.join(d, cur)));
+            const heres = directories(s);
             const anchor = path === null ? null : /^\$(GITHUB_WORKSPACE|GITHUB_ACTION_PATH)(\/|$)/.exec(path);
             const out = new Map<string, { start: string; path?: string; reason?: string }>();
             for (const here of heres) {

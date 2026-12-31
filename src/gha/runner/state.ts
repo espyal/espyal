@@ -1799,6 +1799,15 @@ export function runnerState(g: Graph, ops: ResourceOperation[], reads: EnvRead[]
             } else if (e.rel === "CALLS_SCRIPT" && (t.type === "File" || t.type === "UnresolvedReference")) {
                 const st = stepOf(e.from);
                 if (st) sites.push({ site: e.from, target: e.to, st });
+            } else if (e.rel === "RESOLVES_TO") {
+                // A configured command reads its configuration file.
+                const st = stepOf(e.from);
+                if (st)
+                    sites.push({
+                        site: e.from,
+                        target: t.type === "UnresolvedReference" ? e.to : g.out(e.to, "DERIVED_FROM")[0].to,
+                        st,
+                    });
             }
         }
         const seen = new Set<string>();

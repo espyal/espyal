@@ -12,9 +12,11 @@ import { actionEnvironment, isNodeAction } from "../javascript/binding.js";
 import { inputVariable } from "../javascript/node-models.js";
 import { resolveAction, sources } from "../actions/registry.js";
 import type { ActionModel, ActionResolution } from "../actions/types.js";
+import type { Repo } from "../tools/types.js";
 import {
     isFixedRunnerVariable,
     shellAnalysis,
+    type CommandLimits,
     type Program,
     type ShellAnalysis,
     type ShellRoot,
@@ -130,7 +132,12 @@ const VALUE_TYPES = new Set([
 export function githubActions(
     g: Graph,
     files: GhaFile[],
-    shell: { roots: ShellRoot[]; paths: Iterable<string>; programs?: ReadonlyMap<string, Program> } = {
+    shell: {
+        roots: ShellRoot[];
+        paths: Iterable<string>;
+        programs?: ReadonlyMap<string, Program>;
+        commands?: { repo: Repo; limits?: CommandLimits };
+    } = {
         roots: [],
         paths: [],
     }
@@ -277,7 +284,7 @@ export function githubActions(
     shellScripts();
     // 4c. Their shell semantics; a composite action's script reads, for each name it does not define, the calling step's
     // environment: an implicit input, created before pass 5 binds implicit inputs at every call site.
-    const analyses = shellAnalysis(g, [...shellRoots, ...shell.roots], shell.paths, shell.programs);
+    const analyses = shellAnalysis(g, [...shellRoots, ...shell.roots], shell.paths, shell.programs, shell.commands);
     for (const a of analyses) {
         const c = composite.get(a.owner);
         if (c)

@@ -537,7 +537,7 @@ describe("review fixes", () => {
         expect(t.path(t.at("Assign", WF, "OTHER=x"), write)).toBeNull();
     });
 
-    it("labels a filter's output read from a file operand as command output, not a constant", () => {
+    it("traces a filter's output to the file operand it reads, not to a constant", () => {
         const t = build({
             [WF]: [
                 "on: push",
@@ -553,8 +553,6 @@ describe("review fixes", () => {
         });
         const echo = t.cmd(WF, 'echo "$V"');
         const out = t.h.out(echo, "DECLARES").find((n) => n.type === "StandardStream" && n.name === "stdout")!;
-        expect(t.origins(out.id)).toEqual(["command-output StandardStream stdout"]);
-        const [p] = t.f.trace({ to: [out.id] }).paths;
-        expect(p.end.detail).toBe("output of jq (external)");
+        expect(t.origins(out.id)).toEqual(["initial-file ResourceVersion version.json"]);
     });
 });

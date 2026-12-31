@@ -65,7 +65,7 @@ describe("query commands", () => {
         expect(l.code).toBe(0);
         expect(JSON.parse(l.out).rules.length).toBe(11);
         expect(cli("rules", "list", "--queries", PACK).out).toMatch(
-            /basic-pack@1\.2\.3 .*query API 1, graph schema \[7\]/
+            /basic-pack@1\.2\.3 .*query API 1, graph schema \[8\]/
         );
         const e = cli("rules", "explain", "test/flow", "--queries", PACK);
         expect(JSON.parse(e.out)).toMatchObject({ id: "test/flow", barriers: [{ reason: /line 10/ }] });

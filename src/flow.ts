@@ -83,6 +83,7 @@ export class FlowGraph {
     private readonly declaredBy = new Map<string, string>(); // declaration -> its declaring element (DECLARES)
     private readonly callee = new Map<string, string[]>(); // invocation site -> CALLS_ACTION / _WORKFLOW / _SCRIPT / CALLS targets
     private readonly bound = new Map<string, string[]>(); // Argument -> BINDS_INPUT targets
+    private readonly configured = new Map<string, string[]>(); // command -> RESOLVES_TO targets (what its configuration runs)
     private readonly parts = new Map<string, string[]>(); // DECLARES / EXECUTES / CONTAINS targets (what an element runs)
     private readonly imports = new Map<string, string[]>(); // JavaScript import site -> IMPORTS target
     private ops: {
@@ -123,6 +124,7 @@ export class FlowGraph {
             } else if (l.rel === "EXECUTES" || l.rel === "CONTAINS") push(this.parts, l.from, l.to);
             else if (l.rel === "IMPORTS") push(this.imports, l.from, l.to);
             else if (l.rel === "BINDS_INPUT") push(this.bound, l.from, l.to);
+            else if (l.rel === "RESOLVES_TO") push(this.configured, l.from, l.to);
             else push(this.callee, l.from, l.to);
     }
 
@@ -977,7 +979,7 @@ export class FlowGraph {
             }
             if (n.type === "FileWrite" && n.language === "bash" && !n.props.path && !n.props.target)
                 out.add(at(n, "a write to a computed path"));
-            for (const t of [...(this.parts.get(n.id) ?? []), ...(this.callee.get(n.id) ?? [])])
+            for (const t of [this.parts, this.callee, this.configured].flatMap((m) => m.get(n.id) ?? []))
                 if (!seen.has(t)) queue.push([(seen.add(t), t), dialect]);
         }
         if (defining.size) out.add(`shell code the environment may define (${[...defining].join(", ")})`);
@@ -1290,8 +1292,16 @@ export class FlowGraph {
             return { kind: "unread-argument", detail: `${what} ${name}: not read by ${target!.name}` };
         }
         switch (p.kind) {
-            case "external":
-                return { kind: "external-command", detail: `${what} ${name} (an external program, not analysed)` };
+            case "external": {
+                const runs = (this.configured.get(c.id) ?? []).map((t) => this.nodes.get(t)!);
+                const open = runs.find((t) => t.type === "UnresolvedReference");
+                const why = open
+                    ? `an external program; what it runs is not resolved: ${String(open.props.reason)}`
+                    : runs.length
+                      ? "an external program; not read by the commands its configuration defines"
+                      : "an external program, not analysed";
+                return { kind: "external-command", detail: `${what} ${name} (${why})` };
+            }
             case "interpreter":
                 if (p.code)
                     return {
@@ -1333,6 +1343,7 @@ const LINKS = [
     "CALLS_ACTION",
     "CALLS_WORKFLOW",
     "CALLS_SCRIPT",
+    "RESOLVES_TO",
     "BINDS_INPUT",
     "CALLS",
     "EXECUTES",

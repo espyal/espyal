@@ -497,7 +497,7 @@ describe("B12: a literal GITHUB_OUTPUT record and other writers in its step", ()
         expect(outputEnd(t).kind).toBe("possible-writer");
         // Phase 7 Stage 5: an unknown call (Math has no model) is an unknown effect too (actions/effects.ts).
         expect(outputEnd(t).detail).toMatch(
-            /: Math\.random \(unknown call\) \(dyn\.js:3\), child process of child_process\.execSync \(lib\.js:1\), fs\.appendFileSync to a computed path \(dyn\.js:4\), npx \(helper\.sh:2\)$/
+            /: Math\.random \(unknown call\) \(dyn\.js:3\), child process of child_process\.execSync \(lib\.js:1\), fs\.appendFileSync to a computed path \(dyn\.js:4\), some-tool \(helper\.sh:2\)$/
         );
     });
 

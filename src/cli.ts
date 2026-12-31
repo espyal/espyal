@@ -33,39 +33,51 @@ const program = new Command()
     .description("Graph-based static analysis for CI/CD configuration");
 const graph = program.command("graph").description("Generate and inspect repository graphs");
 
-graph
-    .command("generate <repository>")
-    .description("Parse every YAML, shell and JavaScript file in a repository into a graph database")
-    .requiredOption("-o, --output <file>", "Graph database to create")
-    .option("-f, --force", "Overwrite the output if it exists")
-    .action(async (repository: string, opts: { output: string; force?: boolean }) => {
-        if (!existsSync(repository) || !statSync(repository).isDirectory())
-            throw new Error(`${repository} is not a directory`);
-        // Loaded here only: the generator pulls in the shell parser (WASM), which inspection commands do not need.
-        const { generate } = await import("./generate.js");
-        const { sources, graph: g, summary } = generate(repository);
-        const t0 = performance.now();
-        await GraphDb.write(
-            opts.output,
-            g,
-            sources,
-            {
-                generator: `espyal ${pkg.version}`,
-                schema: SCHEMA_SOURCE,
-                ...summary,
-                durationMs: Math.round(summary.durationMs),
-            },
-            opts.force
+type Limits = { maxCommandDepth?: number; maxCommandTargets?: number };
+/** Limits of the commands that configuration files define (package scripts, makefiles, hooks …). */
+const limitOptions = (c: Command) =>
+    c
+        .option("--max-command-depth <n>", "Most nested commands defined by configuration files (default: 16)", count)
+        .option(
+            "--max-command-targets <n>",
+            "Most commands defined by configuration files to analyse (default: 2000)",
+            count
         );
-        const writeMs = Math.round(performance.now() - t0);
-        const diags = [...g.nodes.values()].filter((n) => n.type === "Diagnostic").length;
-        console.log(
-            `[i] ${summary.files} file(s), ${summary.documents} document(s), ${g.nodes.size} nodes, ${g.edges.length} relationships, ${diags} diagnostic(s)`
-        );
-        console.log(
-            `[i] graph built in ${Math.round(summary.durationMs)} ms, written in ${writeMs} ms to ${opts.output} (${statSync(opts.output).size} bytes)`
-        );
-    });
+
+limitOptions(
+    graph
+        .command("generate <repository>")
+        .description("Parse every YAML, shell and JavaScript file in a repository into a graph database")
+        .requiredOption("-o, --output <file>", "Graph database to create")
+        .option("-f, --force", "Overwrite the output if it exists")
+).action(async (repository: string, opts: { output: string; force?: boolean } & Limits) => {
+    if (!existsSync(repository) || !statSync(repository).isDirectory())
+        throw new Error(`${repository} is not a directory`);
+    // Loaded here only: the generator pulls in the shell parser (WASM), which inspection commands do not need.
+    const { generate } = await import("./generate.js");
+    const { sources, graph: g, summary } = generate(repository, opts);
+    const t0 = performance.now();
+    await GraphDb.write(
+        opts.output,
+        g,
+        sources,
+        {
+            generator: `espyal ${pkg.version}`,
+            schema: SCHEMA_SOURCE,
+            ...summary,
+            durationMs: Math.round(summary.durationMs),
+        },
+        opts.force
+    );
+    const writeMs = Math.round(performance.now() - t0);
+    const diags = [...g.nodes.values()].filter((n) => n.type === "Diagnostic").length;
+    console.log(
+        `[i] ${summary.files} file(s), ${summary.documents} document(s), ${g.nodes.size} nodes, ${g.edges.length} relationships, ${diags} diagnostic(s)`
+    );
+    console.log(
+        `[i] graph built in ${Math.round(summary.durationMs)} ms, written in ${writeMs} ms to ${opts.output} (${statSync(opts.output).size} bytes)`
+    );
+});
 
 graph
     .command("inspect <db> [nodeId]")
@@ -322,12 +334,14 @@ async function findings(
     }
 }
 
-queryOptions(
-    program
-        .command("scan <repository>")
-        .description("Build a repository's graph and run a query pack's rules over it (findings are never stored)")
-        .option("--db <file>", "Also write the graph database to this file (reusable with `graph findings`)")
-).action((repository: string, o: QueryOpts & { db?: string }) => {
+limitOptions(
+    queryOptions(
+        program
+            .command("scan <repository>")
+            .description("Build a repository's graph and run a query pack's rules over it (findings are never stored)")
+            .option("--db <file>", "Also write the graph database to this file (reusable with `graph findings`)")
+    )
+).action((repository: string, o: QueryOpts & { db?: string } & Limits) => {
     if (!existsSync(repository) || !statSync(repository).isDirectory())
         throw new Error(`${repository} is not a directory`);
     // Checked before any work; scan has no --force (GraphDb.write's message would suggest one).
@@ -337,7 +351,7 @@ queryOptions(
         async (t) => {
             const { generate } = await import("./generate.js");
             const t0 = performance.now();
-            const { sources, graph: g, summary, parseMs } = generate(repository);
+            const { sources, graph: g, summary, parseMs } = generate(repository, o);
             const read = performance.now() - t0 - summary.durationMs;
             t["source parsing"] = read + parseMs;
             t["graph construction"] = summary.durationMs - parseMs;
