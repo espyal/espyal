@@ -15,8 +15,8 @@ export type { InputRole, Rel };
 export const QUERY_API = 1;
 
 /** Graph schema versions (`Meta.schemaVersion`) this engine's query API describes. A pack lists the versions its
- * Cypher was written for (`"graphSchema": [8]`); a pack that does not list the engine's version is refused. */
-export const GRAPH_SCHEMAS: readonly number[] = [8];
+ * Cypher was written for (`"graphSchema": [9]`); a pack that does not list the engine's version is refused. */
+export const GRAPH_SCHEMAS: readonly number[] = [9];
 
 /** How bad a violation is if true (TaintWire's scale). A rule property; evidence never changes it. */
 export type Severity = "info" | "low" | "medium" | "high" | "critical";
@@ -35,7 +35,7 @@ export const CERTAINTIES: readonly Certainty[] = ["definite", "conditional", "po
  * depends on a condition, an assumption or incomplete analysis (see the finding's `uncertainty`). */
 export type Status = "confirmed" | "possible";
 
-/** Node types of graph schema 8 (`docs/reference/node-types.md`). Native AST types of the YAML, Bash and JavaScript
+/** Node types of graph schema 9 (`docs/reference/node-types.md`). Native AST types of the YAML, Bash and JavaScript
  * parsers (`Pair`, `CallExpr`, `MemberExpression` …) are also node types: hence the open fallback. */
 export type NodeType =
     | "Repository"
@@ -56,6 +56,8 @@ export type NodeType =
     | "Output"
     | "EnvVar"
     | "Permission"
+    | "DeploymentEnvironment"
+    | "RepositorySettings"
     | "Condition"
     | "Script"
     | "Expression"
@@ -434,6 +436,20 @@ export type UncertaintyKind =
     | "guard"
     | "truncated";
 
+/** A setting of the repository on GitHub that keeps a workflow from starting. */
+export interface EsqBlock {
+    /** The event that cannot start it. */
+    event: string;
+    /** The trigger in the workflow file. */
+    location: EsqLocation;
+    /** `api`: GitHub reports the setting. `observed`: it follows from recent workflow runs. */
+    source: string;
+    /** The setting. */
+    detail: string;
+    /** When the settings were read. */
+    checkedAt: string;
+}
+
 /** One finding. Deterministic: the same graph and pack give the same JSON. */
 export interface EsqFinding {
     /** Stable id: 16 hex digits of sha256 of `dedupKey`. */
@@ -472,6 +488,9 @@ export interface EsqFinding {
     remediation: string;
     /** Set when a barrier or an interceptor row fully restricts the value: the finding is reported but suppressed. */
     suppression?: { by: "barrier" | "interceptor"; reason: string };
+    /** Set when the finding needs an event that these settings of the repository block: it is not reachable while they
+     * stay as they are. It is not fixed. */
+    blockedBy?: EsqBlock[];
     /** `ruleId|primary location|source node id`: findings with equal keys are one (the best evidence is kept). */
     dedupKey: string;
 }
@@ -502,6 +521,10 @@ export interface EsqResult {
     rules: EsqRuleMeta[];
     /** Findings (suppressed ones included), sorted by file, line, column, rule and id. */
     findings: EsqFinding[];
+    /** The repository settings the graph was built with, if any. */
+    settings?: { repository: string; checkedAt: string };
+    /** Findings with `blockedBy` that `hideBlocked` left out. */
+    hiddenFindings?: number;
     /** Opaque and truncated flows, sorted. */
     unknowns: EsqUnknown[];
     /** Rules that failed, with the error. */

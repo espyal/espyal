@@ -10,6 +10,8 @@ import { Graph, locator } from "./graph.js";
 import { dataflow } from "./gha/dataflow.js";
 import { runnerState } from "./gha/runner/state.js";
 import { githubActions, type GhaFile } from "./gha/semantics.js";
+import { applySettings } from "./github/apply.js";
+import type { RepositorySettings } from "./github/settings.js";
 import { nodeId } from "./schema.js";
 import { analyzeJavaScript, type JsAnalysis } from "./javascript/dataflow.js";
 import { ingestJavaScript, isJsFile, JS_EXT, NODE_SHEBANG, type JsFileResult } from "./javascript/frontend.js";
@@ -20,6 +22,7 @@ import { jsRunnerOperations } from "./javascript/runner-adapter.js";
 import { bindGithubScript, embeddedScripts } from "./javascript/github-script.js";
 import { Repo } from "./tools/types.js";
 import { ingestYaml } from "./yaml/frontend.js";
+import { YamlView } from "./yaml/view.js";
 
 const SKIP_DIRS = new Set([".git", "node_modules"]);
 export const isYamlPath = (p: string) => /\.ya?ml$/i.test(p);
@@ -62,13 +65,13 @@ export type Summary = { files: number; documents: number; diagnostics: number; d
  * `paths`: every file of the repository (default: the sources), which scripts may run without it being parsed.
  * `packages`: the repository's package.json files (path -> text), which decide how `.js` files are parsed.
  * `commands`: how to read a configuration file (default: the sources and packages), and the limits of configured
- * commands. */
+ * commands. `settings`: the repository's settings on GitHub, if they are known. */
 export function buildGraph(
     sources: Source[],
     name: string,
     paths: string[] = sources.map((s) => s.path),
     packages: ReadonlyMap<string, string> = new Map(),
-    commands: { read?: (path: string) => string | null; limits?: CommandLimits } = {}
+    commands: { read?: (path: string) => string | null; limits?: CommandLimits; settings?: RepositorySettings } = {}
 ): {
     graph: Graph;
     summary: Summary;
@@ -187,6 +190,7 @@ export function buildGraph(
         programs,
         commands: { repo: configuration, limits: commands.limits },
     });
+    applySettings(g, new YamlView(g), commands.settings);
     // Files the command models put in the graph, for their source text.
     const configs = [...g.nodes.values()].flatMap((n) => {
         const text = n.type === "File" && !given.has(n.name!) ? configuration.loaded(n.name!) : null;
@@ -226,9 +230,12 @@ export function buildGraph(
     };
 }
 
+/** Limits of configured commands, and the repository's settings on GitHub (`fetchSettings`), if they are known. */
+export type GenerateOptions = CommandLimits & { settings?: RepositorySettings };
+
 /** Read and build every YAML, shell and JavaScript file of the repository at `root`, and the configuration files its
  * commands reach. */
-export function generate(root: string, limits: CommandLimits = {}) {
+export function generate(root: string, options: GenerateOptions = {}) {
     const abs = resolve(root);
     const paths = repositoryFiles(abs);
     const sources = discover(abs, paths).map((path) => ({ path, text: readFileSync(join(abs, path), "utf8") }));
@@ -237,6 +244,10 @@ export function generate(root: string, limits: CommandLimits = {}) {
         paths.filter((p) => basename(p) === "package.json").map((p) => [p, readFileSync(join(abs, p), "utf8")])
     );
     const read = (path: string) => readFileSync(join(abs, path), "utf8");
-    const r = buildGraph(sources, basename(abs), paths, packages, { read, limits });
+    const r = buildGraph(sources, basename(abs), paths, packages, {
+        read,
+        limits: options,
+        settings: options.settings,
+    });
     return { ...r, sources: [...sources, ...r.configs] };
 }

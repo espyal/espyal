@@ -15,7 +15,7 @@ describe("loading a query pack", () => {
     it("evaluates .esq modules, keeps shared selectors shared, and reads the manifest", async () => {
         const p = await loadQueryPack(`${PACKS}basic`);
         expect(p.errors).toEqual([]);
-        expect(p.manifest).toMatchObject({ name: "basic-pack", version: "1.2.3", queryApi: 1, graphSchema: [8] });
+        expect(p.manifest).toMatchObject({ name: "basic-pack", version: "1.2.3", queryApi: 1, graphSchema: [9] });
         expect(p.rules.map((r) => r.id).sort()).toEqual([
             "test/bounded",
             "test/capped",
@@ -97,7 +97,7 @@ describe("loading a query pack", () => {
 
     it("refuses an incompatible pack, naming both sides' versions", async () => {
         const msg =
-            /future-pack@9\.0\.0 declares queryApi 2 and graphSchema \[8\]; this espyal provides queryApi 1 and graph schema 8/;
+            /future-pack@9\.0\.0 declares queryApi 2 and graphSchema \[9\]; this espyal provides queryApi 1 and graph schema 9/;
         expect(() => readManifest(`${PACKS}incompatible`)).toThrow(msg);
         await expect(loadQueryPack(`${PACKS}incompatible`)).rejects.toBeInstanceOf(QueryPackError);
         expect(GRAPH_SCHEMAS).toContain(SCHEMA_VERSION);

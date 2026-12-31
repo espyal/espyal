@@ -13,8 +13,9 @@ export const META = "Meta"; // facts about the generation run (duration, counts)
  * IMPORTS), 7: external action summaries (synthetic ActionModel nodes, ExternalReference -REFERS_TO-> ActionModel,
  * CALLS_ACTION resolution props, summary FLOWS_TO between external input and output identities; Meta.actionModels),
  * 8: command semantics (BuildTarget and Hook nodes, synthetic CommandModel nodes; RESOLVES_TO, CONFIGURED_BY; `effects`
- * and `wrappers` of a ShellCommand). */
-export const SCHEMA_VERSION = 8;
+ * and `wrappers` of a ShellCommand), 9: settings on GitHub (DeploymentEnvironment and RepositorySettings nodes;
+ * USES_ENVIRONMENT, LIVE_TRIGGER; `allowed`, `source` and `detail` of a Trigger). */
+export const SCHEMA_VERSION = 9;
 
 // `end` is a Cypher keyword, hence *Offset (as in TaintWire).
 export const NODE_COLUMNS = {
@@ -55,6 +56,8 @@ export const RELATIONS = [
     // GitHub Actions semantics
     "DERIVED_FROM",
     "HAS_TRIGGER",
+    // the HAS_TRIGGER edges whose trigger no known setting of the repository blocks
+    "LIVE_TRIGGER",
     "HAS_JOB",
     "HAS_STEP",
     "DEPENDS_ON",
@@ -70,6 +73,7 @@ export const RELATIONS = [
     "CONFIGURED_BY",
     "HAS_PERMISSION",
     "HAS_CONDITION",
+    "USES_ENVIRONMENT",
     // GitHub Actions expressions, resolution and invocation bindings
     "HAS_EXPRESSION",
     "HAS_DEFAULT",

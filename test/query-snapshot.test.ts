@@ -76,7 +76,7 @@ describe("the downloaded query pack", () => {
             [offline, /ENOTFOUND/],
             [await remote("0.5.0", { archive: false }), /HTTP 503/],
             [await remote("0.5.1", { text: "<html>" }), /not a version/],
-            [await remote("0.6.0", { schema: SCHEMA_VERSION + 1 }), /this espyal provides/],
+            [await remote("0.7.0", { schema: SCHEMA_VERSION + 1 }), /this espyal provides/],
         ] as const) {
             notes = [];
             expect(await run(fetch)).toBe(dir);

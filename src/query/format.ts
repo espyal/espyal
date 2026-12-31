@@ -16,6 +16,9 @@ const LEVEL: Record<Severity, "note" | "warning" | "error"> = {
 const label = (l: EsqLocation) => `${l.type}${l.name !== null ? ` ${JSON.stringify(l.name)}` : ""}`;
 const where = (l: EsqLocation) => (l.file ? `${l.file}:${l.startLine}:${l.startCol}` : "(no file)");
 
+/** The settings that keep a finding from being reachable, each once. */
+const blocked = (f: EsqFinding) => [...new Set(f.blockedBy!.map((b) => b.detail))].join("; ");
+
 /** A SARIF location: physical when the node has a file, else logical (contexts, secrets, action models). */
 function location(l: EsqLocation, message?: string) {
     const msg = message === undefined ? {} : { message: { text: message } };
@@ -64,7 +67,7 @@ function result(f: EsqFinding, index: number) {
         rule: { id: f.ruleId, index, toolComponent: { index: 0 } },
         level: LEVEL[f.severity],
         message: {
-            text: `${f.message}${f.source ? ` (from ${label(f.source)})` : ""}${f.suppression ? ` [suppressed: ${f.suppression.reason}]` : ""}`,
+            text: `${f.message}${f.source ? ` (from ${label(f.source)})` : ""}${f.suppression ? ` [suppressed: ${f.suppression.reason}]` : ""}${f.blockedBy ? ` [not reachable: ${blocked(f)}]` : ""}`,
         },
         locations: [location(f.location)],
         // Only located places: a related location without a file (a context, a secret) is named in the message.
@@ -109,6 +112,7 @@ function result(f: EsqFinding, index: number) {
             provenance: f.provenance,
             annotations: f.annotations,
             dedupKey: f.dedupKey,
+            ...(f.blockedBy && { blockedBy: f.blockedBy }),
         },
     };
 }
@@ -143,7 +147,12 @@ export function toSarif(r: EsqResult) {
                     driver: {
                         name: "espyal",
                         version: r.tool.version,
-                        properties: { queryApi: r.tool.queryApi, graphSchema: r.graphSchema },
+                        properties: {
+                            queryApi: r.tool.queryApi,
+                            graphSchema: r.graphSchema,
+                            ...(r.settings && { settings: r.settings }),
+                            ...(r.hiddenFindings !== undefined && { hiddenFindings: r.hiddenFindings }),
+                        },
                     },
                     extensions: [{ name: r.pack.name, version: r.pack.version, rules: r.rules.map(sarifRule) }],
                 },
@@ -181,6 +190,11 @@ export function formatText(r: EsqResult): string {
             `${r.unknowns.filter((u) => u.reason === "opaque").length} unknown flow(s), ` +
             `${r.unknowns.filter((u) => u.reason === "truncated").length} bound(s) hit, ${r.errors.length} rule error(s)`,
     ];
+    if (r.settings) lines.push(`settings of ${r.settings.repository} on GitHub, read ${r.settings.checkedAt}`);
+    if (r.hiddenFindings)
+        lines.push(
+            `${r.hiddenFindings} finding(s) hidden: these settings keep their workflows from starting (--show-blocked shows them)`
+        );
     for (const f of r.findings) {
         lines.push(
             "",
@@ -188,6 +202,7 @@ export function formatText(r: EsqResult): string {
             `  ${f.message}`,
             `  at ${label(f.location)}${f.source ? `, from ${label(f.source)}${f.source.file ? ` ${where(f.source)}` : ""}` : ""}${f.evidence.path ? ` (${f.evidence.path.edges.length} hop(s), ${f.evidence.certainty})` : ""}`
         );
+        if (f.blockedBy) lines.push(`  not reachable with the present settings: ${blocked(f)}`);
         const c = f.context;
         if (c.workflow || c.triggers.length)
             lines.push(

@@ -44,18 +44,73 @@ const limitOptions = (c: Command) =>
             count
         );
 
-limitOptions(
-    graph
-        .command("generate <repository>")
-        .description("Parse every YAML, shell and JavaScript file in a repository into a graph database")
-        .requiredOption("-o, --output <file>", "Graph database to create")
-        .option("-f, --force", "Overwrite the output if it exists")
-).action(async (repository: string, opts: { output: string; force?: boolean } & Limits) => {
+type GithubOptions = { github?: string | true; settings?: string; tokenFile?: string };
+/** Where the repository's settings on GitHub come from. Without these options nothing is asked. */
+const settingsOptions = (c: Command) =>
+    c
+        .option(
+            "--github [owner/name]",
+            "Read the repository's settings from GitHub (default: the repository of the origin remote)"
+        )
+        .option("--settings <file>", "Use settings that `espyal github settings` wrote; nothing is asked")
+        .option("--token-file <file>", TOKEN_FILE);
+const TOKEN_FILE = "File with a GitHub token (default: $GITHUB_TOKEN or $GH_TOKEN; without one, only public facts)";
+
+/** Ask GitHub for a repository's settings. */
+async function fromGithub(name: string, o: { tokenFile?: string }) {
+    const { fetchSettings, githubApi, githubRequest } = await import("./github/settings.js");
+    const token = (
+        o.tokenFile ? readFileSync(o.tokenFile, "utf8") : process.env.GITHUB_TOKEN || process.env.GH_TOKEN || ""
+    ).trim();
+    const { url, githubCom } = githubApi();
+    return fetchSettings(githubRequest(url, token), name, { admin: !!token, githubCom });
+}
+
+/** The settings the options ask for, if any. */
+async function settingsOf(directory: string, o: GithubOptions) {
+    if (o.settings && o.github) throw new Error("--github and --settings exclude each other");
+    if (!o.settings && !o.github) return undefined;
+    const { githubApi, originRepository, parseSettings } = await import("./github/settings.js");
+    if (o.settings) return parseSettings(readFileSync(o.settings, "utf8"));
+    const { host } = githubApi();
+    const name = o.github === true ? originRepository(directory, host) : o.github!;
+    if (!name) throw new Error(`no origin remote on ${host} in ${directory}: use --github <owner/name>`);
+    return fromGithub(name, o);
+}
+
+program
+    .command("github")
+    .description("Read what only GitHub knows about a repository")
+    .command("settings <owner/name>")
+    .description("Write a repository's environments, workflow states, event policies and token defaults as JSON")
+    .option("-o, --output <file>", "Write to a file instead of stdout")
+    .option("--token-file <file>", TOKEN_FILE)
+    .action(async (name: string, o: { output?: string; tokenFile?: string }) => {
+        out(JSON.stringify(await fromGithub(name, o), null, 2) + "\n", o.output);
+    });
+
+settingsOptions(
+    limitOptions(
+        graph
+            .command("generate <repository>")
+            .description("Parse every YAML, shell and JavaScript file in a repository into a graph database")
+            .requiredOption("-o, --output <file>", "Graph database to create")
+            .option("-f, --force", "Overwrite the output if it exists")
+    )
+).action(async (repository: string, opts: { output: string; force?: boolean } & Limits & GithubOptions) => {
     if (!existsSync(repository) || !statSync(repository).isDirectory())
         throw new Error(`${repository} is not a directory`);
     // Loaded here only: the generator pulls in the shell parser (WASM), which inspection commands do not need.
     const { generate } = await import("./generate.js");
-    const { sources, graph: g, summary } = generate(repository, opts);
+    const {
+        sources,
+        graph: g,
+        summary,
+    } = generate(repository, {
+        maxCommandDepth: opts.maxCommandDepth,
+        maxCommandTargets: opts.maxCommandTargets,
+        settings: await settingsOf(repository, opts),
+    });
     const t0 = performance.now();
     await GraphDb.write(
         opts.output,
@@ -247,7 +302,14 @@ graph
     );
 
 // Query packs (Phase 8). Loaded only by these commands, so graph commands need no pack and no query code.
-type QueryOpts = { format: string; queries?: string; rules?: string; output?: string; timings?: boolean };
+type QueryOpts = {
+    format: string;
+    queries?: string;
+    rules?: string;
+    output?: string;
+    timings?: boolean;
+    showBlocked?: boolean;
+};
 const queryOptions = (c: Command) =>
     c
         .option("--format <format>", "text, json or sarif", "text")
@@ -257,6 +319,10 @@ const queryOptions = (c: Command) =>
         )
         .option("--rules <selection>", "Comma-separated rule set names and rule ids (default: every rule)")
         .option("-o, --output <file>", "Write to a file instead of stdout")
+        .option(
+            "--show-blocked",
+            "Also show findings that settings of the repository on GitHub keep from being reachable"
+        )
         .option("--timings", "Print phase timings, peak RSS and output size to stderr");
 
 /** Load the pack and the rules `--rules` selects; an invalid pack exits 2. */
@@ -292,7 +358,7 @@ async function findings(
     const target = await load(t);
     mark = performance.now();
     try {
-        const { checkCypher, runRules } = await import("./query/run.js");
+        const { checkCypher, hideBlocked, runRules } = await import("./query/run.js");
         const { QueryPackError } = await import("./query/load.js");
         const bad = await checkCypher(target.db, rules);
         if (bad.length)
@@ -301,11 +367,12 @@ async function findings(
             );
         lap("rule loading/initialization");
         const run = { analysisMs: 0, normalizationMs: 0 };
-        const result = await runRules(target, rules, {
+        const every = await runRules(target, rules, {
             pack: { name: pack.manifest.name, version: pack.manifest.version },
             report,
             timings: run,
         });
+        const result = o.showBlocked ? every : hideBlocked(every);
         const fmt = await import("./query/format.js");
         const text =
             o.format === "json"
@@ -334,24 +401,38 @@ async function findings(
     }
 }
 
-limitOptions(
-    queryOptions(
-        program
-            .command("scan <repository>")
-            .description("Build a repository's graph and run a query pack's rules over it (findings are never stored)")
-            .option("--db <file>", "Also write the graph database to this file (reusable with `graph findings`)")
+settingsOptions(
+    limitOptions(
+        queryOptions(
+            program
+                .command("scan <repository>")
+                .description(
+                    "Build a repository's graph and run a query pack's rules over it (findings are never stored)"
+                )
+                .option("--db <file>", "Also write the graph database to this file (reusable with `graph findings`)")
+        )
     )
-).action((repository: string, o: QueryOpts & { db?: string } & Limits) => {
+).action(async (repository: string, o: QueryOpts & { db?: string } & Limits & GithubOptions) => {
     if (!existsSync(repository) || !statSync(repository).isDirectory())
         throw new Error(`${repository} is not a directory`);
     // Checked before any work; scan has no --force (GraphDb.write's message would suggest one).
     if (o.db && existsSync(o.db)) throw new Error(`${o.db} exists: scan --db never overwrites a database`);
+    const settings = await settingsOf(repository, o);
     return findings(
         o,
         async (t) => {
             const { generate } = await import("./generate.js");
             const t0 = performance.now();
-            const { sources, graph: g, summary, parseMs } = generate(repository, o);
+            const {
+                sources,
+                graph: g,
+                summary,
+                parseMs,
+            } = generate(repository, {
+                maxCommandDepth: o.maxCommandDepth,
+                maxCommandTargets: o.maxCommandTargets,
+                settings,
+            });
             const read = performance.now() - t0 - summary.durationMs;
             t["source parsing"] = read + parseMs;
             t["graph construction"] = summary.durationMs - parseMs;

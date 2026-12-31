@@ -280,7 +280,7 @@ describe("action summaries in the database", () => {
         const db = await GraphDb.open(path);
         try {
             const s = await stats(db, path);
-            expect([s.meta.schemaVersion, s.meta.actionModels]).toEqual(["8", ACTION_MODELS]);
+            expect([s.meta.schemaVersion, s.meta.actionModels]).toEqual(["9", ACTION_MODELS]);
             expect(s.meta.actionModels).toContain("actions/github-script@v9.0.0");
             expect(s.actions).toEqual({
                 summary: 7,

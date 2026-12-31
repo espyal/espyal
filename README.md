@@ -45,6 +45,7 @@ espyal graph flow graph.db --from <nodeId>              # where a value goes (--
 espyal graph flow graph.db --from <a> --to <b> --format json   # paths between, with invocation contexts
 espyal graph export graph.db --format json             # or --format dot; -o <file>
 espyal scan ./repository                              # findings; --format json|sarif, -o <file>, --db <file>
+espyal scan ./repository --github                     # also reads its environments, event policies and token defaults
 espyal graph findings graph.db                         # the same rules over an existing database
 espyal rules list                                      # the pack's rules (rules explain <id>: one rule)
 ```

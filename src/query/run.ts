@@ -3,8 +3,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { FlowGraph, type FlowPath, type PathEdge, type TraceResult } from "../flow.js";
-import type { CommandLimits } from "../bash/semantics.js";
-import { generate } from "../generate.js";
+import { generate, type GenerateOptions } from "../generate.js";
 import { META, NODE } from "../schema.js";
 import { GraphDb } from "../store.js";
 import {
@@ -13,6 +12,7 @@ import {
     type Certainty,
     type Confidence,
     type EsqAnnotation,
+    type EsqBlock,
     type EsqContext,
     type EsqFinding,
     type EsqFlowRule,
@@ -91,12 +91,13 @@ export type RunOptions = {
 };
 
 /** Build the graph of the repository at `dir` in memory, with its in-memory database (nothing written to disk).
- * Close `db` when done. `limits`: of the commands that configuration files define. */
+ * Close `db` when done. `options`: limits of the commands that configuration files define, and the repository's
+ * settings on GitHub. */
 export async function openRepository(
     dir: string,
-    limits: CommandLimits = {}
+    options: GenerateOptions = {}
 ): Promise<QueryTarget & { db: GraphDb; flow: FlowGraph }> {
-    const { sources, graph, summary } = generate(dir, limits);
+    const { sources, graph, summary } = generate(dir, options);
     const db = await GraphDb.memory(graph, sources, { generator: `espyal ${VERSION}`, files: summary.files });
     return { db, flow: FlowGraph.fromGraph(graph) };
 }
@@ -130,14 +131,143 @@ export async function checkCypher(db: GraphDb, rules: EsqRule[]): Promise<string
     return errors;
 }
 
-/** Run `rules` over a graph: findings, opaque and truncated flows, and the rules that failed. Deterministic. */
+/** The triggers whose state the repository's settings decide, by workflow. */
+type Triggers = Map<string, { id: string; allowed: string; block: Omit<EsqBlock, "location"> }[]>;
+
+/** Run `rules` over a graph: findings, opaque and truncated flows, and the rules that failed. Deterministic. Where the
+ * repository's settings block a trigger, the rules that look at triggers run a second time without it: a finding that is
+ * gone then is marked `blockedBy`, and stays in the result. */
 export async function runRules(
     target: QueryTarget | GraphDb,
     rules: EsqRule[],
     o: RunOptions = {}
 ): Promise<EsqResult> {
-    const db = target instanceof GraphDb ? target : target.db;
-    let flowGraph = target instanceof GraphDb ? undefined : target.flow;
+    const t: QueryTarget = target instanceof GraphDb ? { db: target } : { ...target };
+    const [node] = await t.db.query(
+        `MATCH (s:${NODE} {type: 'RepositorySettings'}) RETURN s.name AS name, s.props AS props`
+    );
+    if (!node) return (await runPass(t, rules, o)).result;
+    const settings = JSON.parse(String(node.props)) as { checkedAt: string; visibility?: string };
+    const triggers: Triggers = new Map();
+    for (const r of await t.db.query(
+        `MATCH (w:${NODE})-[:HAS_TRIGGER]->(t:${NODE}) RETURN w.id AS w, t.id AS id, t.name AS event, t.props AS props`
+    )) {
+        const p = JSON.parse(String(r.props ?? "{}")) as { allowed?: string; source?: string; detail?: string };
+        const block = {
+            event: String(r.event),
+            source: p.source ?? "unknown",
+            detail: p.detail ?? "",
+            checkedAt: settings.checkedAt,
+        };
+        const list = triggers.get(String(r.w)) ?? [];
+        triggers.set(String(r.w), [...list, { id: String(r.id), allowed: p.allowed ?? "unknown", block }]);
+    }
+    // A default that may apply is worth a note, but hides nothing.
+    const notes = new Map(
+        [...triggers].map(([w, ts]) => [
+            w,
+            settings.visibility === "public"
+                ? ts
+                      .filter((x) => x.block.event === "pull_request_target" && x.allowed === "unknown")
+                      .map((x) => ({ id: x.id, kind: "setting", text: x.block.detail }))
+                : [],
+        ])
+    );
+    const all = await runPass(t, rules, o, { notes });
+    const result = { ...all.result, settings: { repository: String(node.name), checkedAt: settings.checkedAt } };
+    const blocked = [...triggers.values()].flat().filter((x) => x.allowed === "no");
+    if (!blocked.length) return result;
+
+    const affected = new Set(rules.filter((r) => /\bHAS_TRIGGER\b/.test(JSON.stringify(r))).map((r) => r.id));
+    for (let n = -1; n !== affected.size;) {
+        n = affected.size;
+        for (const r of rules) if (r.after?.some((a) => affected.has(a))) affected.add(r.id);
+    }
+    const needed = new Set<string>();
+    const need = (id: string) => {
+        if (needed.has(id)) return;
+        needed.add(id);
+        rules.find((r) => r.id === id)?.after?.forEach(need);
+    };
+    affected.forEach(need);
+    const live = await runPass(
+        t,
+        rules.filter((r) => needed.has(r.id)),
+        { report: [...affected].filter((id) => !o.report || o.report.includes(id)) },
+        { notes, live: true }
+    );
+    const again = new Map(live.result.findings.map((f) => [f.dedupKey, f]));
+    const failed = new Set(live.result.errors.map((e) => e.ruleId)); // nothing is concluded from a rule that failed
+    const at = await t.db.query(
+        `MATCH (t:${NODE}) WHERE t.id IN $ids RETURN t.id AS id, t.name AS name, t.file AS file, t.line AS line, t.col AS col, t.endLine AS endLine, t.endCol AS endCol`,
+        { ids: blocked.map((x) => x.id) }
+    );
+    const located = new Map(
+        at.map((n) => [
+            String(n.id),
+            {
+                node: String(n.id),
+                type: "Trigger",
+                name: str(n.name),
+                file: str(n.file),
+                startLine: num(n.line),
+                startCol: num(n.col) === null ? null : num(n.col)! + 1,
+                endLine: num(n.endLine),
+                endCol: num(n.endCol) === null ? null : num(n.endCol)! + 1,
+            } satisfies EsqLocation,
+        ])
+    );
+    const findings = result.findings.map((f) => {
+        const reached = (all.reached.get(f.dedupKey) ?? []).flatMap((w) => triggers.get(w) ?? []);
+        const dead = reached.length > 0 && reached.every((x) => x.allowed === "no");
+        const gone = affected.has(f.ruleId) && !failed.has(f.ruleId) && !again.has(f.dedupKey);
+        if (!dead && !gone) return again.get(f.dedupKey) ?? f;
+        const own = reached.filter((x) => x.allowed === "no");
+        const by = (own.length ? own : blocked).map((x) => ({ ...x.block, location: located.get(x.id)! }));
+        return { ...f, blockedBy: by.sort((a, b) => cmp(a.location.node, b.location.node)) };
+    });
+    // Without the blocked trigger, a rule may see what it had excused because of it.
+    const before = new Set(findings.map((f) => f.dedupKey));
+    findings.push(...live.result.findings.filter((f) => !before.has(f.dedupKey)));
+    if (o.timings) {
+        o.timings.analysisMs += live.timings.analysisMs;
+        o.timings.normalizationMs += live.timings.normalizationMs;
+    }
+    return { ...result, findings: findings.sort(byPlace) };
+}
+
+/** The result without the findings that the repository's settings block, and how many there were. */
+export function hideBlocked(r: EsqResult): EsqResult {
+    const findings = r.findings.filter((f) => !f.blockedBy);
+    return r.settings ? { ...r, findings, hiddenFindings: r.findings.length - findings.length } : r;
+}
+
+const byPlace = (a: EsqFinding, b: EsqFinding) =>
+    cmp(a.location.file ?? "\uffff", b.location.file ?? "\uffff") ||
+    (a.location.startLine ?? 0) - (b.location.startLine ?? 0) ||
+    (a.location.startCol ?? 0) - (b.location.startCol ?? 0) ||
+    cmp(a.ruleId, b.ruleId) ||
+    cmp(a.id, b.id);
+
+type Note = { id: string; kind: string; text: string };
+
+/** One run of the rules. `live`: with only the triggers no setting blocks. `notes`: rows added to the annotations of
+ * findings in a workflow. `reached`: the workflows each finding runs in, by its key. */
+async function runPass(
+    target: QueryTarget,
+    rules: EsqRule[],
+    o: RunOptions,
+    { live = false, notes: settingNotes = new Map<string, Note[]>() } = {}
+): Promise<{
+    result: EsqResult;
+    reached: Map<string, string[]>;
+    timings: { analysisMs: number; normalizationMs: number };
+}> {
+    const db = {
+        query: (q: string, params?: Record<string, unknown>) =>
+            target.db.query(live ? q.replace(/\bHAS_TRIGGER\b/g, "LIVE_TRIGGER") : q, params),
+    };
+    const reached = new Map<string, string[]>();
     const t0 = performance.now();
     let normalizing = 0;
     const [{ v: schema } = { v: null }] = await db.query(
@@ -249,6 +379,7 @@ export async function runRules(
     // steps or jobs invoke (CALLS_ACTION / CALLS_WORKFLOW) runs for any of them: the triggers are those of every
     // workflow that reaches it, transitively (`entry: any-caller`).
     const contexts = new Map<string, Promise<Omit<EsqContext, "callString">>>();
+    const workflowsOf = new Map<string, string[]>(); // by anchor, filled with `contexts`
     const contextOf = (anchor: string) => {
         let p = contexts.get(anchor);
         if (!p) {
@@ -283,6 +414,7 @@ export async function runRules(
                         todo.push(up.id as string);
                     }
                 }
+                workflowsOf.set(anchor, [...workflows]);
                 c.triggers = await triggersOf([...workflows]);
                 if (invoked) c.entry = "any-caller";
                 return c;
@@ -350,6 +482,10 @@ export async function runRules(
         const params: Q = { sink: c.sink.id, source: c.source, path: c.ids };
         const rows: Q[] = [];
         for (const q of r.interceptors ?? []) rows.push(...(await run(q, params)));
+        const sinkContext = c.path?.nodes.at(-1)?.context ?? [];
+        const anchor = sinkContext[0] ?? c.sink.id;
+        const ctx = await contextOf(anchor);
+        for (const w of workflowsOf.get(anchor)!) rows.push(...(settingNotes.get(w) ?? []));
         const max = r.bounds?.maxFindings ?? DEFAULTS.maxFindings;
         if (count.n >= max) {
             await truncated(r.id, null, `finding bound ${max} reached`);
@@ -387,14 +523,12 @@ export async function runRules(
                 uncertainty.push({ kind: "guard", detail: `${a.kind}: ${a.text}`, node: a.location.node });
         const location = loc(c.sink.anchor ?? c.sink.id);
         const source = c.source === undefined ? undefined : loc(c.source);
-        const sinkContext = c.path?.nodes.at(-1)?.context ?? [];
-        const ctx = await contextOf(sinkContext[0] ?? c.sink.id);
         if (ctx.entry === "any-caller")
             uncertainty.push({
                 kind: "any-caller",
                 detail: `triggers of every local caller: ${ctx.triggers.join(", ")}`,
             });
-        const fg = flowGraph;
+        const fg = target.flow;
         const related: EsqFinding["related"] = [];
         if (source) related.push({ ...source, role: "source" });
         if (c.path) for (const n of c.path.nodes.slice(1, -1)) related.push({ ...loc(n.id), role: "step" });
@@ -466,7 +600,10 @@ export async function runRules(
             dedupKey,
         };
         const old = findings.get(dedupKey);
-        if (!old || better(finding, old)) findings.set(dedupKey, finding);
+        if (!old || better(finding, old)) {
+            findings.set(dedupKey, finding);
+            reached.set(dedupKey, workflowsOf.get(anchor)!);
+        }
         normalizing += performance.now() - t;
         return true;
     };
@@ -484,7 +621,7 @@ export async function runRules(
     };
 
     const flowRule = async (r: EsqFlowRule, flagged?: string[]) => {
-        const fg = (flowGraph ??= await FlowGraph.fromDb(db));
+        const fg = (target.flow ??= await FlowGraph.fromDb(target.db));
         const sources = await union(list(r.sources), flagged);
         const sinks = await union(list(r.sinks), flagged);
         const barriers = new Map<string, string>();
@@ -687,16 +824,7 @@ export async function runRules(
             .filter((r) => report.has(r.id))
             .map(ruleMeta)
             .sort((a, b) => cmp(a.id, b.id)),
-        findings: [...findings.values()]
-            .filter((f) => report.has(f.ruleId))
-            .sort(
-                (a, b) =>
-                    cmp(a.location.file ?? "\uffff", b.location.file ?? "\uffff") ||
-                    (a.location.startLine ?? 0) - (b.location.startLine ?? 0) ||
-                    (a.location.startCol ?? 0) - (b.location.startCol ?? 0) ||
-                    cmp(a.ruleId, b.ruleId) ||
-                    cmp(a.id, b.id)
-            ),
+        findings: [...findings.values()].filter((f) => report.has(f.ruleId)).sort(byPlace),
         unknowns: [...unknowns.values()]
             .filter((u) => report.has(u.ruleId))
             .sort(
@@ -711,11 +839,9 @@ export async function runRules(
         errors,
     };
     normalizing += performance.now() - t;
-    if (o.timings) {
-        o.timings.normalizationMs = normalizing;
-        o.timings.analysisMs = performance.now() - t0 - normalizing;
-    }
-    return out;
+    const timings = { normalizationMs: normalizing, analysisMs: performance.now() - t0 - normalizing };
+    if (o.timings) Object.assign(o.timings, timings);
+    return { result: out, reached, timings };
 }
 
 /** The kept one of two findings with one dedup key: unsuppressed, then more confident, then the shorter path. */

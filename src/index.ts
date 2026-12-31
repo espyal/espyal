@@ -5,7 +5,7 @@ export { ingestYaml } from "./yaml/frontend.js";
 export { ingestShell, mask, placement, shellFile, SHELL_PARSER } from "./bash/frontend.js";
 export { YamlView } from "./yaml/view.js";
 export { githubActions, isActionPath, isWorkflowPath } from "./gha/semantics.js";
-export { buildGraph, discover, generate, repositoryFiles, type Source } from "./generate.js";
+export { buildGraph, discover, generate, repositoryFiles, type GenerateOptions, type Source } from "./generate.js";
 export { GraphDb } from "./store.js";
 export { dataflow, type FlowKind } from "./gha/dataflow.js";
 export {
@@ -26,6 +26,15 @@ export { MODELS, resolveAction } from "./actions/registry.js";
 export { COMMAND_MODELS, isCommandConfig } from "./tools/registry.js";
 export type { Effect, Model as CommandModel } from "./tools/types.js";
 export type { ActionModel, ActionResolution } from "./actions/types.js";
+export {
+    fetchSettings,
+    parseSettings,
+    SETTINGS_VERSION,
+    type EnvironmentSettings,
+    type Fact,
+    type GithubRequest,
+    type RepositorySettings,
+} from "./github/settings.js";
 // Query API v1 (types also at `espyal/query`) and the runtime that loads and runs query packs.
 export * from "./query/api.js";
 export { loadQueryPack, readManifest, resolvePack, selectRules, QueryPackError, type QueryPack } from "./query/load.js";
@@ -34,6 +43,7 @@ export {
     checkCypher,
     confidence,
     CONFIDENCE,
+    hideBlocked,
     openRepository,
     runRules,
     type QueryTarget,

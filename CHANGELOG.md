@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.0
+
+- `espyal scan --github [owner/name]` reads what only GitHub knows about the repository: environments and their
+  protection, switched-off workflows, which events may start a workflow, and token defaults. Without the option nothing
+  is asked. A token comes from `GITHUB_TOKEN`, `GH_TOKEN` or `--token-file`; without one, public facts are read.
+- `espyal github settings <owner/name>` writes them as JSON, and `--settings <file>` uses such a file offline.
+- Findings that need an event which these settings block, or a workflow that is switched off, are hidden, and their number
+  is shown. `--show-blocked` shows them, with the setting (`blockedBy` in JSON and SARIF). GitHub blocks
+  `pull_request_target` in public repositories by default; where it is not certain that this applies, a finding stays
+  and has a note.
+- What could not be read is unknown, and never counts as safe.
+- Library: `fetchSettings`, `parseSettings`, `hideBlocked`, and `settings` in the options of `generate` and
+  `openRepository`. `runRules` returns blocked findings, marked.
+- Graph schema 9: `DeploymentEnvironment` and `RepositorySettings` nodes, `USES_ENVIRONMENT` and `LIVE_TRIGGER`
+  relationships, `allowed`, `source` and `detail` of a `Trigger`. Query packs must declare schema 9: use espyal-queries
+  0.6.0 or later.
+
 ## 0.5.0
 
 - Commands whose work a configuration file defines are resolved to it: package scripts (npm, pnpm, yarn, bun, turbo,
