@@ -59,6 +59,35 @@ const target = async (answers: Record<string, unknown>, o = {}) =>
     eventState(await settings({ ...PUBLIC, ...answers }, o), "pull_request_target", WF);
 
 describe("fetching settings", () => {
+    it("reads what the default branch requires, and does not take classic protection for none", async () => {
+        const branch = async (rules: unknown, protection: unknown) =>
+            (
+                await settings({
+                    ...PUBLIC,
+                    "": { visibility: "public", default_branch: "release/1" },
+                    "/rules/branches/release%2F1?per_page=100": rules,
+                    "/branches/release%2F1": { protection },
+                })
+            ).defaultBranch;
+        const pull = (n: number) => ({ type: "pull_request", parameters: { required_approving_review_count: n } });
+        const off = { enabled: false, required_status_checks: { checks: [] } };
+        const on = { enabled: true, required_status_checks: { checks: [{ context: "test" }] } };
+        const none = { name: "release/1", pullRequest: false, reviews: 0, checks: false };
+        expect(await branch([], off)).toEqual({ source: "api", value: none });
+        expect(await branch([pull(0), pull(2), { type: "required_status_checks" }], off)).toMatchObject({
+            value: { pullRequest: true, reviews: 2, checks: true },
+        });
+        expect(await branch([], on)).toMatchObject({ source: "unknown", reason: expect.stringMatching(/classic/) });
+        expect(await branch([pull(1)], on)).toMatchObject({ value: { reviews: 1, checks: true } });
+        expect(await branch({ message: "?" }, off)).toMatchObject({ source: "unknown" });
+        expect((await settings(PUBLIC)).defaultBranch).toMatchObject({ source: "unknown" });
+        const old = await settings(PUBLIC);
+        delete old.defaultBranch;
+        expect(parseSettings(JSON.stringify(old))).toEqual(old);
+        const wrong = { ...old, defaultBranch: { source: "api", value: { ...none, reviews: "1" } } };
+        expect(() => parseSettings(JSON.stringify(wrong))).toThrow(/defaultBranch/);
+    });
+
     it("reads environments page by page, and keeps no reviewer", async () => {
         const rules = [
             { type: "required_reviewers", prevent_self_review: true, reviewers: [{ reviewer: { login: "someone" } }] },
@@ -113,7 +142,7 @@ describe("fetching settings", () => {
     it("asks only for public facts without rights, and fails when the repository cannot be read", async () => {
         const g = github(PUBLIC);
         await fetchSettings(g.request, "o/r", { admin: false });
-        expect(g.asked).toHaveLength(4);
+        expect(g.asked).toHaveLength(6);
         await expect(fetchSettings(github({}).request, "o/r")).rejects.toThrow(/HTTP 403/);
         for (const name of ["o", "o/r/x", "../x", "o/..", "o/r?x"])
             await expect(fetchSettings(g.request, name)).rejects.toThrow(/not a repository name/);

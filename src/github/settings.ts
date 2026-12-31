@@ -24,6 +24,17 @@ export type EnvironmentSettings = {
     branches: "all" | "protected" | "custom";
 };
 
+/** What GitHub requires before something reaches the default branch, by rulesets and by classic branch protection. */
+export type BranchProtection = {
+    name: string;
+    /** Changes need a pull request: nobody pushes directly. */
+    pullRequest: boolean;
+    /** Approving reviews that a pull request needs. */
+    reviews: number;
+    /** Checks have to pass. */
+    checks: boolean;
+};
+
 export type RepositorySettings = {
     version: typeof SETTINGS_VERSION;
     repository: string;
@@ -44,6 +55,8 @@ export type RepositorySettings = {
     actionsCanApprovePullRequests: Fact<boolean>;
     forkPullRequestApproval: Fact<string>;
     shaPinningRequired: Fact<boolean>;
+    /** Missing in documents of 0.6. */
+    defaultBranch?: Fact<BranchProtection>;
 };
 
 /** Asks GitHub's REST API: `path` starts with `/repos/`. The caller owns the credentials. Must not throw for an HTTP
@@ -117,6 +130,7 @@ export async function fetchSettings(
             ? get("/actions/permissions/fork-pr-contributor-approval", (b) => String(b.approval_policy))
             : needsRights,
     ]);
+    const defaultBranch = await protection(get, String((repo.body as Json).default_branch ?? ""));
     // Runs answer the question only where GitHub's default applies, and only when the policies did not.
     const targetRuns: RepositorySettings["targetRuns"] =
         !githubCom || visibility !== "public"
@@ -147,6 +161,38 @@ export async function fetchSettings(
         actionsCanApprovePullRequests: pick(token, (b) => bool(b.can_approve_pull_request_reviews)),
         forkPullRequestApproval: fork,
         shaPinningRequired: pick(actions, bool),
+        defaultBranch,
+    };
+}
+
+/** Rulesets say what they require to everybody who sees the repository. Of classic protection only its presence and its
+ * checks are public, so with it the reviews are not known, unless a ruleset requires some anyway. */
+async function protection(
+    get: <T>(path: string, read: (body: Json) => T) => Promise<Fact<T>>,
+    name: string
+): Promise<Fact<BranchProtection>> {
+    const at = encodeURIComponent(name);
+    const [rules, classic] = await Promise.all([
+        get(`/rules/branches/${at}?per_page=100`, (b) => (b as unknown as Json[]).map((r) => r)),
+        get(`/branches/${at}`, (b) => ({
+            enabled: b.protection?.enabled as unknown,
+            checks: b.protection?.required_status_checks?.checks?.length > 0,
+        })),
+    ]);
+    if (rules.source === "unknown") return rules;
+    if (classic.source === "unknown") return classic;
+    const pulls = rules.value.filter((r) => r.type === "pull_request");
+    const reviews = Math.max(0, ...pulls.map((r) => Number(r.parameters?.required_approving_review_count ?? 0)));
+    if (classic.value.enabled !== false && !reviews)
+        return { value: null, source: "unknown", reason: "classic branch protection does not say what it requires" };
+    return {
+        value: {
+            name,
+            pullRequest: pulls.length > 0,
+            reviews,
+            checks: classic.value.checks || rules.value.some((r) => r.type === "required_status_checks"),
+        },
+        source: "api",
     };
 }
 
@@ -227,6 +273,8 @@ export function parseSettings(text: string): RepositorySettings {
         actionsCanApprovePullRequests: flag,
         forkPullRequestApproval: text1,
         shaPinningRequired: flag,
+        defaultBranch: (v) =>
+            text1(v?.name) && [v.pullRequest, v.checks].every(flag) && Number.isInteger(v.reviews) && v.reviews >= 0,
     };
     const bad = [
         ...(text1(d.repository) && isRepositoryName(d.repository) ? [] : ["repository"]),
@@ -235,6 +283,7 @@ export function parseSettings(text: string): RepositorySettings {
         ...Object.entries(facts)
             .filter(([k, ok]) => {
                 const f = d[k];
+                if (f === undefined && k === "defaultBranch") return false;
                 return f?.source === "unknown"
                     ? f.value !== null || !text1(f.reason)
                     : !["api", "observed"].includes(f?.source) || !ok(f.value);

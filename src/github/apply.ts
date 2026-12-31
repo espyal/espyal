@@ -21,6 +21,12 @@ export function applySettings(g: Graph, v: YamlView, s?: RepositorySettings) {
             actionsCanApprovePullRequests: s.actionsCanApprovePullRequests.value,
             forkPullRequestApproval: s.forkPullRequestApproval.value,
             shaPinningRequired: s.shaPinningRequired.value,
+            ...(s.defaultBranch?.value && {
+                defaultBranch: s.defaultBranch.value.name,
+                branchPullRequest: s.defaultBranch.value.pullRequest,
+                branchReviews: s.defaultBranch.value.reviews,
+                branchChecks: s.defaultBranch.value.checks,
+            }),
         });
         g.addEdge("REFERS_TO", nodeId("Repository", "repository"), id);
     }

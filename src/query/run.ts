@@ -27,6 +27,7 @@ import {
     type Status,
     type UncertaintyKind,
 } from "./api.js";
+import { isChainRule, resolveChains } from "./chains.js";
 import { cypherParams, list, queries, ruleMeta, ruleSelectors } from "./validate.js";
 
 const VERSION = (
@@ -87,7 +88,11 @@ export type RunOptions = {
      * names them in `after`. */
     report?: string[];
     /** Filled with the time spent searching (selectors, traversal, annotations) and building findings. */
-    timings?: { analysisMs: number; normalizationMs: number };
+    timings?: {
+        analysisMs: number;
+        normalizationMs: number;
+        /** Part of `analysisMs`: following findings to what they lead to. */ chainMs?: number;
+    };
 };
 
 /** Build the graph of the repository at `dir` in memory, with its in-memory database (nothing written to disk).
@@ -102,6 +107,8 @@ export async function openRepository(
     return { db, flow: FlowGraph.fromGraph(graph) };
 }
 
+/** Rules whose results are findings. */
+type Detection = EsqGraphRule | EsqFlowRule;
 type Row = { id: string; kind?: string; certainty?: Certainty; evidence?: string[]; anchor?: string };
 type Q = Record<string, unknown>;
 const str = (x: unknown) => (x === null || x === undefined ? null : String(x));
@@ -134,14 +141,43 @@ export async function checkCypher(db: GraphDb, rules: EsqRule[]): Promise<string
 /** The triggers whose state the repository's settings decide, by workflow. */
 type Triggers = Map<string, { id: string; allowed: string; block: Omit<EsqBlock, "location"> }[]>;
 
-/** Run `rules` over a graph: findings, opaque and truncated flows, and the rules that failed. Deterministic. Where the
- * repository's settings block a trigger, the rules that look at triggers run a second time without it: a finding that is
- * gone then is marked `blockedBy`, and stays in the result. */
+/** Run `rules` over a graph, then follow what their findings lead to when there are capability or consequence rules
+ * (chains.ts). */
 export async function runRules(
     target: QueryTarget | GraphDb,
     rules: EsqRule[],
     o: RunOptions = {}
 ): Promise<EsqResult> {
+    const chained = rules.filter(isChainRule);
+    const detection = rules.filter((r) => !isChainRule(r)) as Detection[];
+    // Everything a chain may start from is needed here, reported or not.
+    const every = await runDetection(target, detection, chained.length ? { ...o, report: undefined } : o);
+    if (!chained.length) return every;
+    const t0 = performance.now();
+    const db = target instanceof GraphDb ? target : target.db;
+    const c = await resolveChains(db, rules, every.findings, new Set(every.errors.map((e) => e.ruleId)));
+    if (o.timings) {
+        o.timings.chainMs = performance.now() - t0;
+        o.timings.analysisMs += o.timings.chainMs;
+    }
+    const report = (id: string) => !o.report || o.report.includes(id);
+    const mine = <T extends { ruleId: string }>(xs: T[]) => xs.filter((x) => report(x.ruleId));
+    return {
+        ...every,
+        rules: [...every.rules, ...chained.map(ruleMeta)].filter((r) => report(r.id)).sort((a, b) => cmp(a.id, b.id)),
+        findings: mine(every.findings),
+        capabilities: mine(c.capabilities),
+        sinks: mine(c.sinks),
+        chains: mine(c.chains),
+        unknowns: [...mine(every.unknowns), ...c.unknowns],
+        errors: [...every.errors, ...c.errors],
+    };
+}
+
+/** Run the detection rules: findings, opaque and truncated flows, and the rules that failed. Deterministic. Where the
+ * repository's settings block a trigger, the rules that look at triggers run a second time without it: a finding that is
+ * gone then is marked `blockedBy`, and stays in the result. */
+async function runDetection(target: QueryTarget | GraphDb, rules: Detection[], o: RunOptions = {}): Promise<EsqResult> {
     const t: QueryTarget = target instanceof GraphDb ? { db: target } : { ...target };
     const [node] = await t.db.query(
         `MATCH (s:${NODE} {type: 'RepositorySettings'}) RETURN s.name AS name, s.props AS props`
@@ -239,7 +275,16 @@ export async function runRules(
 /** The result without the findings that the repository's settings block, and how many there were. */
 export function hideBlocked(r: EsqResult): EsqResult {
     const findings = r.findings.filter((f) => !f.blockedBy);
-    return r.settings ? { ...r, findings, hiddenFindings: r.findings.length - findings.length } : r;
+    if (!r.settings) return r;
+    const hidden = new Set(r.findings.filter((f) => f.blockedBy).map((f) => f.id));
+    const shown = <T extends { findingId: string }>(xs: T[]) => xs.filter((x) => !hidden.has(x.findingId));
+    return {
+        ...r,
+        findings,
+        hiddenFindings: hidden.size,
+        ...(r.capabilities && { capabilities: shown(r.capabilities) }),
+        ...(r.chains && { chains: shown(r.chains) }),
+    };
 }
 
 const byPlace = (a: EsqFinding, b: EsqFinding) =>
@@ -255,7 +300,7 @@ type Note = { id: string; kind: string; text: string };
  * findings in a workflow. `reached`: the workflows each finding runs in, by its key. */
 async function runPass(
     target: QueryTarget,
-    rules: EsqRule[],
+    rules: Detection[],
     o: RunOptions,
     { live = false, notes: settingNotes = new Map<string, Note[]>() } = {}
 ): Promise<{
@@ -458,7 +503,7 @@ async function runPass(
     };
 
     type Candidate = {
-        rule: EsqRule;
+        rule: Detection;
         sink: Row;
         source?: string;
         path?: FlowPath;
@@ -785,9 +830,9 @@ async function runPass(
 
     // Rules in id order, each after the rules its `after` names (validated acyclic when the pack loads).
     const byId = new Map(rules.map((r) => [r.id, r]));
-    const order: EsqRule[] = [];
+    const order: Detection[] = [];
     const placed = new Set<string>();
-    const place = (r: EsqRule) => {
+    const place = (r: Detection) => {
         if (placed.has(r.id)) return;
         placed.add(r.id);
         for (const a of r.after ?? []) if (byId.has(a)) place(byId.get(a)!);

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.0
+
+- Findings can be followed to what they lead to. Two new kinds of rule, `capability` (what somebody holds after a
+  finding, such as write access to the repository) and `consequence` (where that arrives, such as a job that publishes a
+  package), join findings across the workflows of a repository. Findings themselves do not change.
+- `espyal scan` shows under a finding what it leads to, step by step. Each step is `confirmed`, `conditional`, `unknown`
+  or `blocked` by a control that was read, and a chain says whether a person of the project has to act. JSON has
+  `capabilities`, `sinks` and `chains`; SARIF has them in the properties.
+- `--rules consequences/npm-publish` runs one such rule with the rules it needs.
+- `espyal scan --github` also reads what the default branch requires: pull requests, approving reviews and checks.
+- Library: `EsqCapabilityRule`, `EsqConsequenceRule`, `EsqChain` and the types they use; `defaultBranch` in the settings.
+- The graph schema stays 9. Packs with the new rules need this version.
+
 ## 0.6.0
 
 - `espyal scan --github [owner/name]` reads what only GitHub knows about the repository: environments and their

@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { SCHEMA_VERSION } from "../schema.js";
 import { QUERY_API, type EsqRule } from "./api.js";
 import { snapshotDir } from "./snapshot.js";
-import { validateChains, validateRules } from "./validate.js";
+import { inputs, validateChains, validateRules } from "./validate.js";
 
 // child.ts when run from source (tests), which Node >= 22.18 strips natively.
 const CHILD = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "child.ts" : "child.js", import.meta.url));
@@ -201,7 +201,8 @@ export function selectRules(rules: EsqRule[], selection?: string): { rules: EsqR
     const add = (id: string) => {
         if (run.has(id)) return;
         run.add(id);
-        for (const a of rules.find((r) => r.id === id)?.after ?? []) add(a);
+        const r = rules.find((x) => x.id === id);
+        if (r) inputs(r).forEach(add);
     };
     report.forEach(add);
     return { rules: rules.filter((r) => run.has(r.id)), report };

@@ -64,6 +64,10 @@ const isObj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 
 const strings = (x: unknown) => Array.isArray(x) && x.every((s) => typeof s === "string" && s.trim() !== "");
 export const list = <T>(x: T | T[] | undefined): T[] => (x === undefined ? [] : Array.isArray(x) ? x : [x]);
 export const queries = (s: EsqSelector): string[] => list(s.cypher);
+/** The rules whose results a rule reads. */
+export const inputs = (r: EsqRule): string[] => [
+    ...new Set([...(r.after ?? []), ...("links" in r ? r.links.flatMap((l) => l.after) : [])]),
+];
 
 /** Problems with a list of rules (one file's or a whole pack's), as messages. Empty means valid. */
 export function validateRules(input: unknown): string[] {
@@ -71,7 +75,14 @@ export function validateRules(input: unknown): string[] {
     const ids = new Set<string>();
     // Selectors already validated (shared between rules), apart for rules that bind `$flagged` (`after`) and others.
     const checked = { true: new Set<object>(), false: new Set<object>() };
-    const selector = (s: unknown, at: string, path: object[], flagged: boolean, barrier = false) => {
+    const selector = (
+        s: unknown,
+        at: string,
+        path: object[],
+        flagged: boolean,
+        barrier = false,
+        { fields = [] as string[], columns = ["id"] } = {}
+    ) => {
         if (!isObj(s)) return void errors.push(`${at}: a selector must be an object`);
         if (path.includes(s)) return void errors.push(`${at}: selector 'uses' cycle`);
         if (barrier && (typeof s.reason !== "string" || !s.reason.trim()))
@@ -79,7 +90,7 @@ export function validateRules(input: unknown): string[] {
         if (checked[`${flagged}`].has(s)) return;
         checked[`${flagged}`].add(s);
         for (const k of Object.keys(s))
-            if (!["cypher", "uses", ...(barrier ? ["reason"] : [])].includes(k))
+            if (!["cypher", "uses", ...(barrier ? ["reason"] : []), ...fields].includes(k))
                 errors.push(`${at}: unknown selector field '${k}'`);
         const qs = list(s.cypher as unknown);
         if (!qs.length || !qs.every((q) => typeof q === "string" && q.trim()))
@@ -89,7 +100,7 @@ export function validateRules(input: unknown): string[] {
         const bound = [...(isObj(uses) ? Object.keys(uses) : []), ...(flagged ? ["flagged"] : [])];
         for (const q of qs) {
             if (typeof q !== "string") continue;
-            const p = cypherProblem(q);
+            const p = cypherProblem(q, columns);
             if (p) errors.push(`${at}.cypher: ${p}`);
             for (const name of cypherParams(q))
                 if (!bound.includes(name))
@@ -161,8 +172,29 @@ export function validateRules(input: unknown): string[] {
         flagged = r.after !== undefined;
         if (flagged && (!strings(r.after) || !(r.after as string[]).length))
             errors.push(`${at}: 'after' must list rule ids`);
+        if (r.kind === "capability" || r.kind === "consequence") {
+            for (const k of ["after", "match", "sources", "barriers", "interceptors", "exclusions", "bounds", "red"])
+                if (r[k] !== undefined) errors.push(`${at}: '${k}' applies to graph and flow rules only`);
+            if (r.kind === "consequence") {
+                if (typeof r.target !== "string" || !ID.test(r.target)) errors.push(`${at}: 'target' must match ${ID}`);
+                const all = list(r.sinks as unknown);
+                if (!all.length) errors.push(`${at}.sinks: at least one selector`);
+                all.forEach((s, j) => selector(s, `${at}.sinks[${j}]`, [], false, false, { columns: ["id", "job"] }));
+            } else if (r.sinks !== undefined || r.target !== undefined)
+                errors.push(`${at}: 'sinks' and 'target' apply to consequence rules only`);
+            if (!Array.isArray(r.links) || !r.links.length) return void errors.push(`${at}: 'links' must list links`);
+            return r.links.forEach((l, j) => {
+                if (!strings(l?.after) || !l.after.length) errors.push(`${at}.links[${j}]: 'after' must list rule ids`);
+                selector(l, `${at}.links[${j}]`, [], true, false, {
+                    fields: ["after"],
+                    columns: ["from", "id", "text"],
+                });
+            });
+        }
         const kind = r.kind === "graph" || r.kind === "flow" ? r.kind : null;
-        if (!kind) return void errors.push(`${at}: 'kind' must be graph or flow`);
+        if (!kind) return void errors.push(`${at}: 'kind' must be graph, flow, capability or consequence`);
+        for (const k of ["links", "target"])
+            if (r[k] !== undefined) errors.push(`${at}: '${k}' applies to capability and consequence rules only`);
         annotations(r.interceptors, `${at}.interceptors`, ANNOTATION_PARAMS[kind], ["id", "kind", "text"]);
         annotations(r.exclusions, `${at}.exclusions`, ANNOTATION_PARAMS[kind], ["id"]);
         if (kind === "graph") {
@@ -192,14 +224,20 @@ export function validateChains(rules: EsqRule[]): string[] {
     const errors: string[] = [];
     const byId = new Map(rules.map((r) => [r.id, r]));
     for (const r of rules)
-        for (const a of r.after ?? []) if (!byId.has(a)) errors.push(`${r.id}: 'after' names unknown rule '${a}'`);
+        for (const a of inputs(r)) {
+            const k = byId.get(a)?.kind;
+            if (!k) errors.push(`${r.id}: 'after' names unknown rule '${a}'`);
+            else if (k === "consequence") errors.push(`${r.id}: 'after' names '${a}': nothing follows a consequence`);
+            else if (k === "capability" && !("links" in r))
+                errors.push(`${r.id}: 'after' names '${a}': a ${r.kind} rule cannot follow a capability`);
+        }
     const state = new Map<string, "visiting" | "done">();
     const visit = (id: string, path: string[]) => {
         if (state.get(id) === "done" || !byId.has(id)) return;
         if (state.get(id) === "visiting")
             return void errors.push(`${id}: 'after' cycle ${[...path.slice(path.indexOf(id)), id].join(" -> ")}`);
         state.set(id, "visiting");
-        for (const a of byId.get(id)!.after ?? []) visit(a, [...path, id]);
+        for (const a of inputs(byId.get(id)!)) visit(a, [...path, id]);
         state.set(id, "done");
     };
     for (const r of [...rules].sort((a, b) => (a.id < b.id ? -1 : 1))) visit(r.id, []);
@@ -208,7 +246,10 @@ export function validateChains(rules: EsqRule[]): string[] {
 
 /** Every selector of a rule, by role (primary first). */
 export function ruleSelectors(r: EsqRule): EsqSelector[] {
-    return r.kind === "graph" ? list(r.match) : [...list(r.sinks), ...list(r.sources), ...list(r.barriers ?? [])];
+    if (r.kind === "graph") return list(r.match);
+    if (r.kind === "capability") return r.links;
+    if (r.kind === "consequence") return [...list(r.sinks), ...r.links];
+    return [...list(r.sinks), ...list(r.sources), ...list(r.barriers ?? [])];
 }
 
 /** A rule's metadata, without queries, in a fixed key order. */
@@ -233,6 +274,7 @@ export function ruleMeta(r: EsqRule): EsqRuleMeta {
         ...opt("tags"),
         ...opt("ruleset"),
         ...opt("red"),
-        ...opt("after"),
+        ...(inputs(r).length && { after: inputs(r) }),
+        ...("target" in r && { target: r.target }),
     };
 }

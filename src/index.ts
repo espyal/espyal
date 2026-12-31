@@ -30,6 +30,7 @@ export {
     fetchSettings,
     parseSettings,
     SETTINGS_VERSION,
+    type BranchProtection,
     type EnvironmentSettings,
     type Fact,
     type GithubRequest,

@@ -298,12 +298,55 @@ export interface EsqFlowRule extends EsqRuleBase {
     summaries?: boolean;
 }
 
+/** How sure one transition of a chain is, best first. `confirmed`: what was read shows it. `conditional`: it needs
+ * something that may or may not hold (an `if:`). `unknown`: it depends on a fact that could not be read. `blocked`: a
+ * verified control stops it. The state of a chain is the last of its steps' in this order. */
+export const CHAIN_STATES = ["confirmed", "conditional", "unknown", "blocked"] as const;
+export type ChainState = (typeof CHAIN_STATES)[number];
+/** Whether somebody of the project has to act, unknowingly, before a transition happens. */
+export const INTERACTIONS = ["none", "maintainer"] as const;
+export type Interaction = (typeof INTERACTIONS)[number];
+
+/** One way from something reached before to something new. Its queries get `$flagged`: the nodes that the rules of
+ * `after` reached (a finding's primary location, a capability's node). They `RETURN from` (one of those), `id` (the node
+ * reached) and `text` (what happens, as a sentence), and may return `state` (default `confirmed`), `interaction`
+ * (default `none`) and `evidence` (node ids that show it, such as the control). */
+export interface EsqLink extends EsqSelector {
+    /** Ids of detection or capability rules. */
+    after: string[];
+}
+
+/** A capability rule: what somebody holds after a finding, for example write access to the repository. Never a finding. */
+export interface EsqCapabilityRule extends EsqRuleBase {
+    /** Rule kind. */
+    kind: "capability";
+    /** How it is obtained. */
+    links: EsqLink[];
+}
+
+/** A consequence rule: a second-level sink, and how capabilities lead to it. Its results are chains, not findings. */
+export interface EsqConsequenceRule extends EsqRuleBase {
+    /** Rule kind. */
+    kind: "consequence";
+    /** What is reached, in one word (`pypi`, `npm`, `release`, `container`). */
+    target: string;
+    /** Where that happens in the repository. Each query must `RETURN id, job` (the job it runs in). Listed in the
+     * result also when nothing leads there. */
+    sinks: EsqSelector | EsqSelector[];
+    /** How it is reached: every link ends at one of `sinks`. */
+    links: EsqLink[];
+}
+
 /** A rule of query API v1. A `.esq` file's `export default` is one rule or a list of them; a file without a default
  * export is a library of shared selectors and strings. */
-export type EsqRule = EsqGraphRule | EsqFlowRule;
+export type EsqRule = EsqGraphRule | EsqFlowRule | EsqCapabilityRule | EsqConsequenceRule;
 
 /** The metadata of a rule, without its queries (as results and SARIF carry it). */
-export type EsqRuleMeta = Omit<EsqRuleBase, "interceptors" | "exclusions" | "bounds"> & { kind: EsqRule["kind"] };
+export type EsqRuleMeta = Omit<EsqRuleBase, "interceptors" | "exclusions" | "bounds"> & {
+    kind: EsqRule["kind"];
+    /** Of a consequence rule. */
+    target?: string;
+};
 
 /** A place in the repository. Lines and columns are 1-based (SARIF's convention); columns count UTF-16 units. */
 export interface EsqLocation {
@@ -495,6 +538,56 @@ export interface EsqFinding {
     dedupKey: string;
 }
 
+/** One transition of a chain, or its finding (the first step). */
+export interface EsqChainStep {
+    /** The rule that says so. */
+    ruleId: string;
+    /** What is reached. */
+    location: EsqLocation;
+    state: ChainState;
+    interaction: Interaction;
+    /** What happens, or what stops it. */
+    text: string;
+    /** Further places that show it. */
+    evidence?: EsqLocation[];
+}
+
+/** What somebody holds after a finding. */
+export interface EsqCapability {
+    ruleId: string;
+    /** The finding it starts from (`EsqFinding.id`). */
+    findingId: string;
+    location: EsqLocation;
+    state: ChainState;
+    interaction: Interaction;
+    steps: EsqChainStep[];
+}
+
+/** A second-level sink, whether or not something leads there. */
+export interface EsqChainSink {
+    ruleId: string;
+    target: string;
+    location: EsqLocation;
+    job: EsqLocation;
+}
+
+/** A finding and what it leads to: the best path from one finding to one sink. */
+export interface EsqChain {
+    /** Stable id: from the rule, the finding and the place of the sink. */
+    id: string;
+    ruleId: string;
+    target: string;
+    severity: Severity;
+    message: string;
+    findingId: string;
+    /** The weakest state of its steps. */
+    state: ChainState;
+    interaction: Interaction;
+    sink: EsqChainSink;
+    /** In order; the first one is the finding. */
+    steps: EsqChainStep[];
+}
+
 /** Opaque or truncated analysis, reported apart from findings. */
 export interface EsqUnknown {
     /** Rule id. */
@@ -525,6 +618,11 @@ export interface EsqResult {
     settings?: { repository: string; checkedAt: string };
     /** Findings with `blockedBy` that `hideBlocked` left out. */
     hiddenFindings?: number;
+    /** Set when capability or consequence rules ran: what the findings give, the second-level sinks of the repository,
+     * and the chains between them. None of these is a finding. */
+    capabilities?: EsqCapability[];
+    sinks?: EsqChainSink[];
+    chains?: EsqChain[];
     /** Opaque and truncated flows, sorted. */
     unknowns: EsqUnknown[];
     /** Rules that failed, with the error. */

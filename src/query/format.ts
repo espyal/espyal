@@ -1,5 +1,5 @@
 // Output formats of a rule run: deterministic JSON, SARIF 2.1.0 and a concise text summary.
-import type { EsqFinding, EsqLocation, EsqResult, EsqRuleMeta, Severity } from "./api.js";
+import type { EsqChain, EsqFinding, EsqLocation, EsqResult, EsqRuleMeta, Severity } from "./api.js";
 
 /** Deterministic JSON (the result is built in a fixed order and sorted). */
 export const toJson = (r: EsqResult) => JSON.stringify(r, null, 2) + "\n";
@@ -18,6 +18,10 @@ const where = (l: EsqLocation) => (l.file ? `${l.file}:${l.startLine}:${l.startC
 
 /** The settings that keep a finding from being reachable, each once. */
 const blocked = (f: EsqFinding) => [...new Set(f.blockedBy!.map((b) => b.detail))].join("; ");
+
+/** What a chain says in one line. */
+const summary = (c: EsqChain) =>
+    `${c.target} ${where(c.sink.location)} [${c.state}${c.interaction === "maintainer" ? ", needs a person of the project" : ""}]`;
 
 /** A SARIF location: physical when the node has a file, else logical (contexts, secrets, action models). */
 function location(l: EsqLocation, message?: string) {
@@ -60,7 +64,7 @@ function sarifRule(r: EsqRuleMeta) {
     };
 }
 
-function result(f: EsqFinding, index: number) {
+function result(f: EsqFinding, index: number, chains: EsqChain[] | undefined) {
     const path = f.evidence.path;
     return {
         ruleId: f.ruleId,
@@ -113,6 +117,7 @@ function result(f: EsqFinding, index: number) {
             annotations: f.annotations,
             dedupKey: f.dedupKey,
             ...(f.blockedBy && { blockedBy: f.blockedBy }),
+            ...(chains && { chains: chains.filter((c) => c.findingId === f.id) }),
         },
     };
 }
@@ -152,6 +157,7 @@ export function toSarif(r: EsqResult) {
                             graphSchema: r.graphSchema,
                             ...(r.settings && { settings: r.settings }),
                             ...(r.hiddenFindings !== undefined && { hiddenFindings: r.hiddenFindings }),
+                            ...(r.sinks && { sinks: r.sinks }),
                         },
                     },
                     extensions: [{ name: r.pack.name, version: r.pack.version, rules: r.rules.map(sarifRule) }],
@@ -175,7 +181,7 @@ export function toSarif(r: EsqResult) {
                         ],
                     },
                 ],
-                results: r.findings.map((f) => result(f, index.get(f.ruleId)!)),
+                results: r.findings.map((f) => result(f, index.get(f.ruleId)!, r.chains)),
             },
         ],
     };
@@ -195,6 +201,14 @@ export function formatText(r: EsqResult): string {
         lines.push(
             `${r.hiddenFindings} finding(s) hidden: these settings keep their workflows from starting (--show-blocked shows them)`
         );
+    if (r.chains)
+        lines.push(
+            `${r.sinks!.length} place(s) that publish, ${r.chains.filter((c) => c.state !== "blocked").length} chain(s) from a finding to one of them, ${r.chains.filter((c) => c.state === "blocked").length} stopped by a control`
+        );
+    const chain = (c: EsqChain) => {
+        lines.push(`  leads to ${summary(c)}`);
+        for (const s of c.steps.slice(1)) lines.push(`    ${s.state}: ${s.text}`);
+    };
     for (const f of r.findings) {
         lines.push(
             "",
@@ -211,6 +225,17 @@ export function formatText(r: EsqResult): string {
         // A guard's detail already starts with its kind (`guard: <annotation text>`).
         for (const u of f.uncertainty)
             lines.push(`  ? ${u.detail.startsWith(`${u.kind}: `) ? u.detail : `${u.kind}: ${u.detail}`}`);
+        r.chains?.filter((c) => c.findingId === f.id).forEach(chain);
+    }
+    // Chains whose finding is not reported, because its rule was not selected.
+    const reported = new Set(r.findings.map((f) => f.id));
+    for (const c of r.chains?.filter((c) => !reported.has(c.findingId)) ?? []) {
+        lines.push(
+            "",
+            `${c.severity.toUpperCase()} ${c.ruleId}`,
+            `  from ${c.steps[0].ruleId} ${where(c.steps[0].location)}`
+        );
+        chain(c);
     }
     for (const u of r.unknowns)
         lines.push(
