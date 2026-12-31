@@ -3,6 +3,7 @@
 import { describe, expect, it } from "vitest";
 import { buildGraph } from "../src/generate.js";
 import type { Graph } from "../src/graph.js";
+import { isCommandConfig } from "../src/tools/registry.js";
 import { CASES } from "./fixtures/commands/cases.js";
 
 const WF = ".github/workflows/w.yml";
@@ -63,4 +64,11 @@ describe("command models", () => {
             expect(reached(g)).toEqual(expected);
             expect(g.dangling()).toEqual([]);
         });
+    it("names every configuration file the models use", () => {
+        const scripts = /\.sh$|gradlew$/;
+        for (const [name, files] of CASES)
+            for (const f of Object.keys(files))
+                expect([name, f, isCommandConfig(f)]).toEqual([name, f, !scripts.test(f)]);
+        for (const f of ["README.md", "src/index.ts", "a/b.sh", "docs/mise.md"]) expect(isCommandConfig(f)).toBe(false);
+    });
 });

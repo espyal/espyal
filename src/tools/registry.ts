@@ -5,7 +5,7 @@ import { CONTAINER_MODELS } from "./containers.js";
 import { HOOK_MODELS } from "./hooks.js";
 import { JS_MODELS } from "./js.js";
 import { MAKE_MODELS } from "./make.js";
-import { BUNDLE_EXEC, OPAQUE_MODELS, WRAPPER_MODELS } from "./opaque.js";
+import { BUNDLE_EXEC, isOpaqueConfig, OPAQUE_MODELS, WRAPPER_MODELS } from "./opaque.js";
 import { PYTHON_MODELS } from "./python.js";
 import { RELEASE_MODELS } from "./release.js";
 import { TASK_MODELS } from "./tasks.js";
@@ -58,10 +58,11 @@ export const effectsOf = (name: string, args: (string | null)[]): Effect[] => {
     return EFFECTS.filter(([n, re]) => n === name && re.test(line)).flatMap(([, , e]) => e);
 };
 
-/** Files a model may read: what a snapshot that holds only some of a repository's files must include. */
+/** Files a model reads or looks for: what a snapshot that holds only some of a repository's files must include. */
 export const isCommandConfig = (path: string): boolean => {
     const name = posix.basename(path);
     return (
+        isOpaqueConfig(name) ||
         /^(package|composer|project|nx|turbo|lerna|deno|wrangler|devcontainer|\.devcontainer|docker-bake)\.jsonc?$/.test(
             name
         ) ||

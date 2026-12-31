@@ -369,6 +369,12 @@ export const OPAQUE_MODELS: Model[] = Object.entries(ROWS).map(([name, r]) => ({
     resolve: resolver(r),
 }));
 
+const FILES = Object.values(ROWS).flatMap((r) => r.files.split(" ").map((f) => posix.basename(f)));
+const FILE_NAMES = new Set(FILES.filter((f) => !f.startsWith("*")));
+const FILE_ENDS = FILES.filter((f) => f.startsWith("*")).map((f) => f.slice(1));
+/** A file name that decides what one of these tools runs. */
+export const isOpaqueConfig = (name: string) => FILE_NAMES.has(name) || FILE_ENDS.some((e) => name.endsWith(e));
+
 /** Programs that run the command in their own arguments, and nothing else. */
 const WRAPPERS: Record<string, [valued: string, operands: number, docs: string]> = {
     timeout: [
