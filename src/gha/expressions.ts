@@ -122,8 +122,11 @@ export function parseExpression(
     text: string,
     at: (i: number, j: number) => Loc
 ): Parsed {
+    // GitHub's lexer counts a line break inside a string, but goes on counting columns from the line before it.
     const lineStarts = [0];
-    for (let i = 0; i < text.length; i++) if (text[i] === "\n") lineStarts.push(i + 1);
+    for (let i = 0, inString = false; i < text.length; i++)
+        if (text[i] === "'") inString = !inString;
+        else if (text[i] === "\n") lineStarts.push(inString ? lineStarts.at(-1)! : i + 1);
     const off = (p: { line: number; column: number }) => (lineStarts[p.line] ?? 0) + p.column;
     let tree: Expr;
     try {

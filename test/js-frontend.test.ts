@@ -403,6 +403,23 @@ describe("javascript frontend: syntax errors and limits", () => {
         ]);
     });
 
+    it.each(['import("a", , );', "async(,) => 1;"])("keeps a failure of the parser to its own code: %s", (code) => {
+        const t = build({ "bad.js": code, "good.js": "f();" });
+        expect(t.h.all("Diagnostic", { name: "JS_SYNTAX" }).map((n) => n.file)).toEqual(["bad.js"]);
+        expect(program(t, "good.js").type).toBe("Program");
+    });
+
+    it("analyses around a pattern part that the parser left out", () => {
+        const t = build({ "a.js": "({ get a() {} } = x);\n(({ m() {} }) => 0)(x);\n[b] = y;\n" });
+        expect(t.h.all("Diagnostic", { name: "JS_SYNTAX" }).length).toBeGreaterThan(0);
+        expect(t.h.all("Identifier", { name: "b" })).toHaveLength(1);
+    });
+
+    it("takes an environment variable's name as it is, also `constructor`", () => {
+        const t = build({ "a.js": "f(process.env.constructor, process.env.__proto__);\n" });
+        expect(t.node.programs.get("a.js")!.env).toHaveProperty("constructor");
+    });
+
     it("reports a fatal error without AST and marks the File", () => {
         const file = h.one("File", { name: "syntax/fatal.js" });
         expect(h.props(file)).toEqual({

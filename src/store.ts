@@ -97,29 +97,29 @@ export class GraphDb {
         await this.query(`CREATE NODE TABLE ${META}(key STRING PRIMARY KEY, value STRING)`);
         for (const rel of RELATIONS)
             await this.query(`CREATE REL TABLE ${rel}(FROM ${NODE} TO ${NODE}, ${cols(REL_COLUMNS)})`);
-        const ret = (c: object) =>
-            Object.keys(c)
-                .map((k) => `r.${k}`)
-                .join(", ");
-        await this.batched(`COPY ${NODE} FROM (UNWIND $rows AS r RETURN ${ret(NODE_COLUMNS)})`, [...g.nodes.values()]);
-        await this.batched(`COPY ${SOURCE} FROM (UNWIND $rows AS r RETURN r.path, r.text)`, sources);
-        await this.batched(
-            `COPY ${META} FROM (UNWIND $rows AS r RETURN r.key, r.value)`,
+        await this.copy(NODE, NODE_COLUMNS, [...g.nodes.values()]);
+        await this.copy(
+            SOURCE,
+            { path: "STRING", code: "STRING" },
+            sources.map((x) => ({ path: x.path, code: x.text }))
+        );
+        await this.copy(
+            META,
+            { key: "STRING", value: "STRING" },
             Object.entries({
                 ...meta,
                 schemaVersion: SCHEMA_VERSION,
                 shellParser: SHELL_PARSER,
                 jsParser: JS_PARSER,
                 actionModels: ACTION_MODELS,
-            }).map(([key, value]) => ({
-                key,
-                value: String(value),
-            }))
+            }).map(([key, value]) => ({ key, value }))
         );
-        for (const rel of RELATIONS) {
-            const rows = g.edges.filter((e) => e.rel === rel);
-            await this.batched(`COPY ${rel} FROM (UNWIND $rows AS r RETURN r.from, r.to, ${ret(REL_COLUMNS)})`, rows);
-        }
+        for (const rel of RELATIONS)
+            await this.copy(
+                rel,
+                { from: "STRING", to: "STRING", ...REL_COLUMNS },
+                g.edges.filter((e) => e.rel === rel)
+            );
         await this.query("CHECKPOINT");
     }
 
@@ -159,11 +159,21 @@ export class GraphDb {
         await this.db.close();
     }
 
-    private async batched(cypher: string, rows: object[]) {
+    /** Every value goes in as a string (or null) and is cast to its column's type. So all rows have one type, whatever
+     * they hold, and a number that is none (NaN) is stored as null instead of ending the analysis. Objects would also
+     * take about three times as long. */
+    private async copy(table: string, columns: Record<string, string>, rows: object[]) {
         if (!rows.length) return;
-        const stmt = await this.conn.prepare(cypher);
+        const cols = Object.entries(columns).map(([name, type]) => ({ name, type: type.split(" ")[0] }));
+        const casts = cols.map((c, i) => `CAST(r[${i + 1}] AS ${c.type})`).join(", ");
+        const stmt = await this.conn.prepare(`COPY ${table} FROM (UNWIND $rows AS r RETURN ${casts})`);
+        const text = (v: unknown, type: string) =>
+            v === null || v === undefined || (type === "INT64" && !Number.isSafeInteger(v)) ? null : String(v);
         for (let i = 0; i < rows.length; i += BATCH_SIZE) {
-            const r = await this.conn.execute(stmt, { rows: rows.slice(i, i + BATCH_SIZE) } as never);
+            const batch = rows
+                .slice(i, i + BATCH_SIZE)
+                .map((r) => cols.map((c) => text((r as Record<string, unknown>)[c.name], c.type)));
+            const r = await this.conn.execute(stmt, { rows: batch } as never);
             for (const x of Array.isArray(r) ? r : [r]) x.close();
         }
     }

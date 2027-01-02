@@ -188,7 +188,6 @@ export function ingestJavaScript(
     try {
         ast = parseJs(text, decision.sourceType);
     } catch (e) {
-        if (!(e instanceof SyntaxError) && !(e instanceof RangeError)) throw e;
         if (e instanceof RangeError) {
             // The parser recursed deeper than the JavaScript stack: valid code may nest that deep (I8), so this is a
             // limit of the parser, not a syntax error. Like a too large file: File node, no AST.
@@ -206,7 +205,8 @@ export function ingestJavaScript(
             );
             return out;
         }
-        // A SyntaxError carries Babel's `pos`.
+        // A SyntaxError carries Babel's `pos`. On some broken code the parser itself fails (a TypeError, no `pos`): one
+        // file that is not parsed, not the end of the analysis.
         const err = e as ParseError;
         const message = strip(err.message);
         const offset = err.pos ?? 0;
@@ -285,7 +285,6 @@ export function ingestEmbedded(
             plugins: [],
         });
     } catch (err) {
-        if (!(err instanceof SyntaxError) && !(err instanceof RangeError)) throw err;
         if (err instanceof RangeError) {
             out.notParsed = "nesting deeper than the parser supports (its recursion exceeded the stack)";
             diag(e.owner, 0, "JS_NOT_PARSED", `JavaScript not parsed: ${out.notParsed}`, "info");

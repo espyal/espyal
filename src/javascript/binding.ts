@@ -27,7 +27,7 @@
 import { isBuiltin } from "node:module";
 import { posix } from "node:path";
 import { isFixedRunnerVariable, runnerVariable, RUNNER_VARIABLES, type Program } from "../bash/semantics.js";
-import type { Graph, Loc } from "../graph.js";
+import { envVars, type Graph, type Loc } from "../graph.js";
 import { nodeId } from "../schema.js";
 import { YamlView } from "../yaml/view.js";
 import type { JsAnalysis } from "./dataflow.js";
@@ -103,6 +103,7 @@ export function bindActions(g: Graph, js: JsAnalysis) {
         if (e.rel === "HAS_STEP") ownerOf.set(e.to, e.from);
     }
 
+    const env = envVars(g);
     for (const action of [...g.nodes.values()]) {
         if (action.type !== "Action" || action.language !== "github-actions") continue;
         const using = g.props(action.id).using;
@@ -203,9 +204,7 @@ export function bindActions(g: Graph, js: JsAnalysis) {
             if (g.node(e.to).type === "Argument" && g.props(e.to).kind === "with")
                 passed.set(inputVariable(g.node(e.to).name!), e.to);
         const vars = new Map<string, string>();
-        for (const e of g.edges)
-            if (e.rel === "SCOPES" && e.to === step && g.node(e.from).type === "EnvVar" && g.node(e.from).name)
-                vars.set(g.node(e.from).name!, e.from);
+        for (const v of env.get(step) ?? []) if (v.name) vars.set(v.name, v.id);
         const owner = g.node(ownerOf.get(step)!);
         if (owner.type === "Action")
             for (const e of g.out(owner.id, "DECLARES")) {

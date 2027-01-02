@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.1
+
+- An expression with a line break inside a string no longer ends the analysis (`Value nan is not within INT64 range`,
+  `incompatible STRUCT`). Its parts are located correctly, and no single value can stop the graph from loading.
+- JavaScript on which the parser itself fails (`import("a", , )`) is reported as a syntax error of that file. So is a
+  pattern with a method in it. Before, one such file ended the analysis.
+- A program that reads an environment variable named like an object's own property (`constructor`) is analysed.
+- Repositories with many or very large workflows take much less time: building the graph is two to three times faster,
+  and so is loading it.
+- No changes to the graph schema (9), the options or the output.
+
 ## 0.7.0
 
 - Findings can be followed to what they lead to. Two new kinds of rule, `capability` (what somebody holds after a

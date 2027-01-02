@@ -95,6 +95,20 @@ export class Graph {
     }
 }
 
+/** The EnvVar nodes that scope each step, job or workflow, by its id. One pass over the edges: ask once, not per step. */
+export function envVars(g: Graph): Map<string, NodeRow[]> {
+    const out = new Map<string, NodeRow[]>();
+    for (const e of g.edges) {
+        if (e.rel !== "SCOPES") continue;
+        const v = g.node(e.from);
+        if (v.type !== "EnvVar") continue;
+        const list = out.get(e.to);
+        if (list) list.push(v);
+        else out.set(e.to, [v]);
+    }
+    return out;
+}
+
 /** Offsets -> Loc for one file's text (1-based lines, 0-based columns, UTF-16 offsets as in the parser). */
 export function locator(text: string): (start: number, end: number) => Loc {
     const starts = [0];

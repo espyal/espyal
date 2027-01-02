@@ -98,6 +98,12 @@ describe("github-script v9.0.0: parsing and locations (GS1)", () => {
         invariants(b.graph);
     });
 
+    it("keeps a failure of the parser to the script that causes it", () => {
+        const b = build([...step(['import("a", , );']), ...step(["f();"])]);
+        expect(js(b, "Diagnostic").map((d) => d.name)).toEqual(["JS_SYNTAX"]);
+        expect(js(b, "Module")).toHaveLength(1);
+    });
+
     it("reports a syntax error at its YAML location (recovered: the module stays; fatal: the Argument says why)", () => {
         const b = build([
             ...step(["a b"]),

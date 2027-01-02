@@ -829,7 +829,13 @@ export function processSummaries(g: Graph, js: JsAnalysis, shebangs: ReadonlySet
     const out = new Map<string, Program>();
     const byFile = new Map(js.modules.map((m) => [m.file, m.module]));
     for (const m of js.modules) {
-        const p: Program = { shebang: shebangs.has(m.file), argv: {}, env: {}, stdin: [], stdout: [] };
+        const p: Program = {
+            shebang: shebangs.has(m.file),
+            argv: Object.create(null),
+            env: Object.create(null),
+            stdin: [],
+            stdout: [],
+        };
         const add = (r: Record<string, string[]>, k: string, id: string) => void (r[k] ??= []).push(id);
         // In Module id order, as before the closure helper existed (node ids per name keep their order).
         const files = [...closures.get(m.file)!].sort((a, b) => (byFile.get(a)! < byFile.get(b)! ? -1 : 1));

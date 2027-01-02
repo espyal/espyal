@@ -1323,7 +1323,8 @@ class Pass {
 
     // ---- writes ----
     /** Bind `from` (flows into the target) to a declaration / assignment pattern; `op` is the WRITES operation. */
-    private destructure(t: JsNode, from: Item[], shape: Shape, op: JsNode, s: St, c: Ctx) {
+    private destructure(t: JsNode | null, from: Item[], shape: Shape, op: JsNode, s: St, c: Ctx) {
+        if (!t) return; // a part the parser left out when it recovered from a syntax error
         const m = c.m;
         switch (t.type) {
             case "Identifier": {

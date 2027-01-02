@@ -40,6 +40,17 @@ describe("GitHub Actions expression frontend", () => {
         expect(h.code(h.one("ContextAccess"))).toBe("github");
     });
 
+    it("locates what follows a line break, inside and outside a string", () => {
+        const { graph: g, h } = wf(
+            "on: push\njobs:\n  j:\n    steps:\n      - run: |\n          echo ${{ contains('[\n            1]', inputs.a)\n            && inputs.b }}\n"
+        );
+        expect(h.all("Expression")).toHaveLength(1);
+        expect(h.all("IndexAccess").map((n) => h.code(n))).toEqual(["inputs.a", "inputs.b"]);
+        for (const n of g.nodes.values())
+            for (const k of ["startOffset", "endOffset", "line", "col", "endLine", "endCol"] as const)
+                expect(n[k] === null || Number.isSafeInteger(n[k]), `${n.type} ${k} ${n[k]}`).toBe(true);
+    });
+
     it("treats if: fields as implicit expressions", () => {
         const { h } = wf(
             "on: push\njobs:\n  j:\n    if: github.ref == 'refs/heads/main'\n    steps:\n      - if: ${{ success() }}\n        run: x\n"

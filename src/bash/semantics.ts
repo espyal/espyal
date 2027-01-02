@@ -27,7 +27,7 @@ import {
     UnAritOperator as UA,
     UnTestOperator as UT,
 } from "sh-syntax/sync";
-import { locator, type Graph, type Loc } from "../graph.js";
+import { envVars, locator, type Graph, type Loc } from "../graph.js";
 import type { FlowKind } from "../gha/dataflow.js";
 import { nodeId, type Rel } from "../schema.js";
 import { formatOf } from "../tools/config.js";
@@ -350,6 +350,7 @@ type Summary = {
  * previous pass the summaries (functions by id, files by root), each file's start directories ("?": unknown) and
  * invocation modes, and the files each root sources. */
 type World = {
+    stepEnv: ReadonlyMap<string, string[]>; // inline script -> the names its step's `env:` sets
     paths: Set<string>;
     programs: ReadonlyMap<string, Program>;
     files: Map<string, { root: string; shifts: boolean }>; // by path; a configured script by its node id
@@ -399,7 +400,16 @@ export function shellAnalysis(
     for (const n of g.nodes.values())
         if (n.type === "Interpolation" && n.language === LANGUAGE) interpolated.add(g.out(n.id, "DERIVED_FROM")[0].to);
     const parsed = roots.filter((r) => r.result.root);
+    const env = envVars(g);
+    const stepEnv = new Map<string, string[]>();
+    for (const e of g.edges)
+        if (e.rel === "EXECUTES" && !stepEnv.has(e.to))
+            stepEnv.set(
+                e.to,
+                (env.get(e.from) ?? []).map((v) => v.name!)
+            );
     const world: World = {
+        stepEnv,
         paths: new Set(paths),
         programs,
         files: new Map(
@@ -463,8 +473,9 @@ export function shellAnalysis(
             done.add(i);
             res[i] = all[i].run(cur);
             for (const [k, v] of res[i].summaries) cur.set(k, v);
+            const changed = JSON.stringify(calls[i]) !== JSON.stringify(res[i].calls);
             calls[i] = res[i].calls;
-            Object.assign(world, derive());
+            if (changed) Object.assign(world, derive());
             if (callersFirst) queue.unshift(...callees(i).filter((j) => !done.has(j)));
             // Configured scripts first reached by this root.
             for (; known < all.length; known++) queue.push(known);
@@ -898,10 +909,7 @@ function analyse(g: Graph, r: ShellRoot, interpolated: Set<string>, world: World
         // Variables the step's YAML `env:` puts in the process environment are exported: reassigned without `export`,
         // they still pass to child processes (bash keeps the export attribute of inherited variables).
         if (!self) {
-            const step = g.edges.find((e) => e.rel === "EXECUTES" && e.to === r.owner)?.from;
-            for (const e of g.edges)
-                if (e.rel === "SCOPES" && e.to === step && g.node(e.from).type === "EnvVar")
-                    s.exported.add(g.node(e.from).name!);
+            for (const name of world.stepEnv.get(r.owner) ?? []) s.exported.add(name);
         }
         // A configured script's computed parts: a variable of its environment, or a parameter the tool gives it.
         for (const h of r.target?.holes ?? [])
